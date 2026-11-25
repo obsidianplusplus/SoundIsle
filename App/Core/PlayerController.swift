@@ -1,0 +1,317 @@
+import AVFoundation
+import MediaPlayer
+import Observation
+
+@MainActor @Observable
+final class PlayerController {
+    private(set) var currentTrack: Track?
+    private(set) var queue: [Track] = []
+    private(set) var isPlaying = false
+    private(set) var isLoading = false
+    private(set) var position: Double = 0
+    private(set) var duration: Double = 0
+    var lyrics: [LyricLine] = []
+    var volume: Float = 0.7 { didSet { engine.volume = min(1, max(0, volume)) } }
+    var shuffle = false
+    var repeatMode: RepeatMode = .all
+    var errorMessage: String?
+    @ObservationIgnored var onSelect: ((Track) -> Void)?
+    @ObservationIgnored private let engine = AVPlayer()
+    @ObservationIgnored private var timeObserver: Any?
+    @ObservationIgnored private var statusObserver: NSKeyValueObservation?
+    @ObservationIgnored private var itemObserver: NSKeyValueObservation?
+    @ObservationIgnored private var endObserver: NSObjectProtocol?
+    @ObservationIgnored private var interruptionObserver: NSObjectProtocol?
+    @ObservationIgnored private var shouldResume = false
+    @ObservationIgnored private var playbackRequested = false
+    @ObservationIgnored private var resumptionObserver: NSObjectProtocol?
+    @ObservationIgnored private var failureObserver: NSObjectProtocol?
+    @ObservationIgnored private var sourceURLs: [URL] = []
+    @ObservationIgnored private var sourceIndex = 0
+    @ObservationIgnored private var sourceGeneration = UUID()
+    @ObservationIgnored private var sourceWatchdog: Task<Void, Never>?
+    @ObservationIgnored private var isResolvingSource = false
+    @ObservationIgnored private var isInterrupted = false
+    @ObservationIgnored private var remoteTargets: [(MPRemoteCommand, Any)] = []
+    @ObservationIgnored private var stalledObserver: NSObjectProtocol?
+    @ObservationIgnored private var errorLogObserver: NSObjectProtocol?
+#if DEBUG
+    @ObservationIgnored private var diagnosticEvents: [String] = []
+    var playbackDiagnosticSummary: String {
+        let item = engine.currentItem
+        let error = item?.error as NSError?
+        let session = AVAudioSession.sharedInstance()
+        return "position=\(position) duration=\(duration) state=\(engine.timeControlStatus.rawValue) requested=\(playbackRequested) interrupted=\(isInterrupted) source=\(sourceIndex + 1)/\(sourceURLs.count) item=\(item?.status.rawValue ?? -1) waiting=\(engine.reasonForWaitingToPlay?.rawValue ?? "none") otherAudio=\(session.isOtherAudioPlaying) candidate=\(session.isNowPlayingCandidate) error=\(error?.domain ?? "none"):\(error?.code ?? 0)"
+    }
+#endif
+
+    init() {
+        engine.volume = volume
+        timeObserver = engine.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let seconds = self.engine.currentTime().seconds
+                self.position = seconds.isFinite ? max(0, seconds) : 0
+                if let value = self.engine.currentItem?.duration.seconds, value.isFinite, value > 0 { self.duration = value }
+                self.updateNowPlaying()
+            }
+        }
+        statusObserver = engine.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isPlaying = self.engine.timeControlStatus == .playing
+                self.isLoading = self.playbackRequested && (self.engine.timeControlStatus == .waitingToPlayAtSpecifiedRate || self.isResolvingSource)
+                self.recordPlaybackEvent("time-control")
+                if self.isPlaying { self.sourceWatchdog?.cancel() }
+                else if self.playbackRequested, !self.isInterrupted, self.engine.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+                        let item = self.engine.currentItem {
+                    self.startSourceWatchdog(generation: self.sourceGeneration, item: ObjectIdentifier(item))
+                }
+            }
+        }
+        endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] notification in
+            let identifier = (notification.object as? AVPlayerItem).map(ObjectIdentifier.init)
+            Task { @MainActor [weak self] in
+                guard let self, let current = self.engine.currentItem, ObjectIdentifier(current) == identifier else { return }
+                self.recordPlaybackEvent("item-ended")
+                if self.repeatMode == .one { self.seek(to: 0); self.engine.play() }
+                else { self.advance(automatically: true) }
+            }
+        }
+        failureObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] notification in
+            let identifier = (notification.object as? AVPlayerItem).map(ObjectIdentifier.init)
+            Task { @MainActor [weak self] in
+                guard let self, let item = self.engine.currentItem, ObjectIdentifier(item) == identifier else { return }
+                self.recordPlaybackEvent("item-failed-to-end")
+                self.advanceSource(failedItem: ObjectIdentifier(item))
+            }
+        }
+        interruptionObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.didBecomeInactiveNotification, object: nil, queue: .main) { [weak self] notification in
+            let context = notification.userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext
+            let source = context?.source.rawValue ?? -1
+            let reason = context?.interruptionContext.map { Int($0.reason.rawValue) } ?? -1
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.shouldResume = self.playbackRequested
+                self.isInterrupted = true; self.sourceWatchdog?.cancel()
+                self.recordPlaybackEvent("audio-session-inactive source=\(source) reason=\(reason)")
+                self.engine.pause()
+            }
+        }
+        resumptionObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.resumptionRecommendationNotification, object: nil, queue: .main) { [weak self] notification in
+            let recommended = (notification.userInfo?[AVAudioSession.resumptionContextKey] as? AVAudioSession.ResumptionContext)?.recommendation == .shouldResume
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.recordPlaybackEvent(recommended ? "resume-recommended" : "resume-not-recommended")
+                guard recommended, self.shouldResume else { return }
+                self.shouldResume = false
+                self.isInterrupted = false
+                do { try AVAudioSession.sharedInstance().setActive(true); self.engine.play() }
+                catch { self.fail(error.localizedDescription) }
+            }
+        }
+        stalledObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.playbackStalledNotification, object: nil, queue: .main) { [weak self] notification in
+            let identifier = (notification.object as? AVPlayerItem).map(ObjectIdentifier.init)
+            Task { @MainActor [weak self] in
+                guard let self, let current = self.engine.currentItem, ObjectIdentifier(current) == identifier else { return }
+                self.recordPlaybackEvent("item-stalled")
+            }
+        }
+        errorLogObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.newErrorLogEntryNotification, object: nil, queue: .main) { [weak self] notification in
+            let item = notification.object as? AVPlayerItem
+            let identifier = item.map(ObjectIdentifier.init)
+            let code = item?.errorLog()?.events.last?.errorStatusCode ?? 0
+            Task { @MainActor [weak self] in
+                guard let self, let current = self.engine.currentItem, ObjectIdentifier(current) == identifier else { return }
+                self.recordPlaybackEvent("media-error code=\(code)")
+            }
+        }
+        configureRemoteCommands()
+    }
+
+    isolated deinit {
+        sourceWatchdog?.cancel()
+        if let timeObserver { engine.removeTimeObserver(timeObserver) }
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        if let interruptionObserver { NotificationCenter.default.removeObserver(interruptionObserver) }
+        if let resumptionObserver { NotificationCenter.default.removeObserver(resumptionObserver) }
+        if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }
+        if let stalledObserver { NotificationCenter.default.removeObserver(stalledObserver) }
+        if let errorLogObserver { NotificationCenter.default.removeObserver(errorLogObserver) }
+        for (command, target) in remoteTargets { command.removeTarget(target) }
+    }
+
+    func prepare(_ track: Track, context: [Track]) {
+        sourceGeneration = UUID(); sourceWatchdog?.cancel(); sourceURLs = []; sourceIndex = 0
+        playbackRequested = true; shouldResume = false; isResolvingSource = true; isInterrupted = false
+        engine.pause()
+        engine.replaceCurrentItem(with: nil)
+        itemObserver = nil
+        currentTrack = track
+        if !context.isEmpty { queue = context }
+        if !queue.contains(where: { $0.id == track.id }) { queue.append(track) }
+        position = 0; duration = track.duration; lyrics = []; errorMessage = nil; isLoading = true
+        recordPlaybackEvent("track-prepared")
+    }
+    func load(url: URL) throws {
+        try load(urls: [url])
+    }
+    func load(urls: [URL]) throws {
+        var seen: Set<URL> = []
+        sourceURLs = Array(urls.filter { ($0.isFileURL || $0.scheme == "https") && seen.insert($0).inserted }.prefix(8))
+        guard let first = sourceURLs.first else { throw MusicError.message("QQ 音乐未返回有效的安全音源。") }
+        sourceIndex = 0; isResolvingSource = false
+        let session = AVAudioSession.sharedInstance()
+        // Let music coexist with audio from other windows and immersive apps.
+        // System interruptions (calls, closing the window, etc.) still take priority.
+        try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try session.setIsNowPlayingCandidate(true)
+        try session.setActive(true)
+        installSource(first, resumeAt: 0)
+    }
+    private func installSource(_ url: URL, resumeAt: Double) {
+        sourceGeneration = UUID(); sourceWatchdog?.cancel()
+        let generation = sourceGeneration
+        errorMessage = nil; isLoading = playbackRequested
+        let item = AVPlayerItem(url: url)
+        itemObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            let failed = item.status == .failed
+            let identifier = ObjectIdentifier(item)
+            Task { @MainActor [weak self] in
+                guard let self, generation == self.sourceGeneration,
+                      let current = self.engine.currentItem, ObjectIdentifier(current) == identifier else { return }
+                if failed { self.advanceSource(failedItem: identifier) }
+            }
+        }
+        engine.replaceCurrentItem(with: item)
+        recordPlaybackEvent("source-installed")
+        if resumeAt > 0 { engine.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600)) }
+        if playbackRequested, !isInterrupted { engine.play(); startSourceWatchdog(generation: generation, item: ObjectIdentifier(item)) }
+        updateNowPlaying()
+    }
+    private func startSourceWatchdog(generation: UUID, item: ObjectIdentifier) {
+        sourceWatchdog?.cancel()
+        sourceWatchdog = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(12)) } catch { return }
+            guard let self, !Task.isCancelled, generation == self.sourceGeneration,
+                  self.playbackRequested, !self.isInterrupted, !self.isPlaying else { return }
+            self.recordPlaybackEvent("source-timeout")
+            self.advanceSource(failedItem: item)
+        }
+    }
+    private func advanceSource(failedItem: ObjectIdentifier) {
+        guard let current = engine.currentItem, ObjectIdentifier(current) == failedItem else { return }
+        recordPlaybackEvent("source-fallback")
+        if sourceIndex + 1 < sourceURLs.count {
+            sourceIndex += 1
+            installSource(sourceURLs[sourceIndex], resumeAt: position)
+        } else {
+            fail("暂时无法连接可用的 QQ 音乐音频线路，请检查网络后重试。")
+        }
+    }
+    func fail(_ message: String) {
+        recordPlaybackEvent("playback-failed")
+        sourceWatchdog?.cancel(); isResolvingSource = false
+        errorMessage = message; isLoading = false; isPlaying = false; playbackRequested = false; engine.pause()
+    }
+    func togglePlayback() {
+        guard currentTrack != nil else { return }
+        recordPlaybackEvent("user-toggle")
+        if playbackRequested && !isInterrupted {
+            pausePlayback()
+        } else {
+            resumePlayback()
+        }
+    }
+    private func pausePlayback() {
+        playbackRequested = false; shouldResume = false; sourceWatchdog?.cancel()
+        engine.pause(); isPlaying = false; isLoading = false
+        updateNowPlaying()
+    }
+    private func resumePlayback() {
+        guard currentTrack != nil else { return }
+        playbackRequested = true; shouldResume = false
+        if isResolvingSource { isLoading = true; return }
+        if engine.currentItem == nil || engine.currentItem?.status == .failed {
+            if let currentTrack { onSelect?(currentTrack) }; return
+        }
+        do {
+            try AVAudioSession.sharedInstance().setActive(true); isInterrupted = false; engine.play()
+            if let item = engine.currentItem { startSourceWatchdog(generation: sourceGeneration, item: ObjectIdentifier(item)) }
+        }
+        catch { fail(error.localizedDescription) }
+    }
+    func next() { advance(automatically: false) }
+    func previous() {
+        if position > 3 { seek(to: 0); return }
+        guard let currentTrack, let index = queue.firstIndex(where: { $0.id == currentTrack.id }), !queue.isEmpty else { return }
+        onSelect?(queue[(index - 1 + queue.count) % queue.count])
+    }
+    private func advance(automatically: Bool) {
+        guard let currentTrack, let index = queue.firstIndex(where: { $0.id == currentTrack.id }), !queue.isEmpty else { return }
+        if shuffle, let next = queue.filter({ $0.id != currentTrack.id }).randomElement() { onSelect?(next); return }
+        if index + 1 < queue.count { onSelect?(queue[index + 1]) }
+        else if repeatMode == .all || !automatically { onSelect?(queue[0]) }
+        else { engine.pause(); isPlaying = false; playbackRequested = false }
+    }
+    func seek(to seconds: Double) {
+        guard seconds.isFinite else { return }
+        let target = min(max(0, seconds), max(0, duration))
+        position = target
+        engine.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+    func enqueue(_ track: Track) { if !queue.contains(where: { $0.id == track.id }) { queue.append(track) } }
+    func playQueued(_ track: Track) { onSelect?(track) }
+    func removeFromQueue(id: String) {
+        queue.removeAll { $0.id == id }
+        if currentTrack?.id == id { if let next = queue.first { onSelect?(next) } else { stop() } }
+    }
+    func stop() {
+        recordPlaybackEvent("playback-stopped")
+        sourceWatchdog?.cancel(); sourceGeneration = UUID(); sourceURLs = []; isResolvingSource = false
+        playbackRequested = false; shouldResume = false; isInterrupted = false
+        engine.pause(); engine.replaceCurrentItem(with: nil); currentTrack = nil
+        queue = []; lyrics = []; position = 0; duration = 0; isPlaying = false; isLoading = false
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+    /// Bounded local diagnostics; never record names, identifiers, URLs or credentials.
+    private func recordPlaybackEvent(_ event: String) {
+#if DEBUG
+        let line = "\(Date().ISO8601Format()) \(event) \(playbackDiagnosticSummary)"
+        diagnosticEvents.append(line)
+        if diagnosticEvents.count > 160 { diagnosticEvents.removeFirst(diagnosticEvents.count - 160) }
+        guard let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        try? Data(diagnosticEvents.joined(separator: "\n").utf8).write(to: folder.appendingPathComponent("playback-events.txt"), options: .atomic)
+#endif
+    }
+    private func updateNowPlaying() {
+        guard let track = currentTrack else { return }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = [MPMediaItemPropertyTitle: track.title,
+            MPMediaItemPropertyArtist: track.artist, MPMediaItemPropertyAlbumTitle: track.album,
+            MPMediaItemPropertyPlaybackDuration: duration, MPNowPlayingInfoPropertyElapsedPlaybackTime: position,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0]
+    }
+    private func configureRemoteCommands() {
+        let center = MPRemoteCommandCenter.shared()
+        remoteTargets.append((center.togglePlayPauseCommand, center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in self?.togglePlayback() }; return .success
+        }))
+        remoteTargets.append((center.playCommand, center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in self?.resumePlayback() }; return .success
+        }))
+        remoteTargets.append((center.pauseCommand, center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in self?.pausePlayback() }; return .success
+        }))
+        remoteTargets.append((center.nextTrackCommand, center.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in self?.next() }; return .success
+        }))
+        remoteTargets.append((center.previousTrackCommand, center.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in self?.previous() }; return .success
+        }))
+        remoteTargets.append((center.changePlaybackPositionCommand, center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            let position = event.positionTime
+            Task { @MainActor [weak self] in self?.seek(to: position) }; return .success
+        }))
+    }
+}

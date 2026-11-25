@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Used only for xrsimulator builds without a development team. Hardware
+         builds must use the identifiers supplied by their real signing team. -->
+    <key>application-identifier</key>
+    <string>SOUNDISLE0.$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+    <key>keychain-access-groups</key>
+    <array>
+        <string>SOUNDISLE0.$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+    </array>
+</dict>
+</plist>

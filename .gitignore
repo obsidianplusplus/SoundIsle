@@ -1,0 +1,37 @@
+.build/
+.swiftpm/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+.DS_Store
+
+# Local work and generated build artifacts
+work/
+outputs/
+build/
+*.xcresult/
+*.xcarchive/
+*.log
+*.dSYM/
+*.ipa
+*.app/
+*.zip
+
+# Signing material and local credentials
+*.mobileprovision
+*.provisionprofile
+*.p12
+*.p8
+*.key
+*.pem
+.env
+.env.*
+Config/Local.xcconfig
+
+# Interactive account input and runtime reports
+phone.txt
+code.txt
+continue.txt
+runtime-playback-check.txt
+playback-events.txt
+media-stage.txt
