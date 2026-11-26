@@ -10,6 +10,8 @@ final class PlayerController {
     private(set) var isLoading = false
     private(set) var position: Double = 0
     private(set) var duration: Double = 0
+    private(set) var actualQuality: AudioQuality?
+    private(set) var qualityLabel = "音质"
     var lyrics: [LyricLine] = []
     var volume: Float = 0.7 { didSet { engine.volume = min(1, max(0, volume)) } }
     var shuffle = false
@@ -32,6 +34,7 @@ final class PlayerController {
     @ObservationIgnored private var sourceWatchdog: Task<Void, Never>?
     @ObservationIgnored private var isResolvingSource = false
     @ObservationIgnored private var isInterrupted = false
+    @ObservationIgnored private var pendingResumePosition: Double?
     @ObservationIgnored private var remoteTargets: [(MPRemoteCommand, Any)] = []
     @ObservationIgnored private var stalledObserver: NSObjectProtocol?
     @ObservationIgnored private var errorLogObserver: NSObjectProtocol?
@@ -51,7 +54,7 @@ final class PlayerController {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let seconds = self.engine.currentTime().seconds
-                self.position = seconds.isFinite ? max(0, seconds) : 0
+                self.position = self.pendingResumePosition ?? (seconds.isFinite ? max(0, seconds) : 0)
                 if let value = self.engine.currentItem?.duration.seconds, value.isFinite, value > 0 { self.duration = value }
                 self.updateNowPlaying()
             }
@@ -60,7 +63,7 @@ final class PlayerController {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isPlaying = self.engine.timeControlStatus == .playing
-                self.isLoading = self.playbackRequested && (self.engine.timeControlStatus == .waitingToPlayAtSpecifiedRate || self.isResolvingSource)
+                self.isLoading = self.playbackRequested && (self.engine.timeControlStatus == .waitingToPlayAtSpecifiedRate || self.isResolvingSource || self.pendingResumePosition != nil)
                 self.recordPlaybackEvent("time-control")
                 if self.isPlaying { self.sourceWatchdog?.cancel() }
                 else if self.playbackRequested, !self.isInterrupted, self.engine.timeControlStatus == .waitingToPlayAtSpecifiedRate,
@@ -106,7 +109,11 @@ final class PlayerController {
                 guard recommended, self.shouldResume else { return }
                 self.shouldResume = false
                 self.isInterrupted = false
-                do { try AVAudioSession.sharedInstance().setActive(true); self.engine.play() }
+                do {
+                    try AVAudioSession.sharedInstance().setActive(true)
+                    if self.pendingResumePosition != nil { self.isLoading = true; return }
+                    self.engine.play()
+                }
                 catch { self.fail(error.localizedDescription) }
             }
         }
@@ -148,6 +155,8 @@ final class PlayerController {
         engine.replaceCurrentItem(with: nil)
         itemObserver = nil
         currentTrack = track
+        actualQuality = nil; qualityLabel = track.demoResource == nil ? "正在获取音源" : "本机音频"
+        pendingResumePosition = nil
         if !context.isEmpty { queue = context }
         if !queue.contains(where: { $0.id == track.id }) { queue.append(track) }
         position = 0; duration = track.duration; lyrics = []; errorMessage = nil; isLoading = true
@@ -157,17 +166,37 @@ final class PlayerController {
         try load(urls: [url])
     }
     func load(urls: [URL]) throws {
+        try configureSources(urls, resumeAt: 0)
+        actualQuality = nil
+        qualityLabel = urls.first?.isFileURL == true ? "本机音频" : "在线音频"
+    }
+    func load(stream: StreamResponse) throws {
+        try configureSources(stream.urls ?? [stream.url], resumeAt: 0)
+        actualQuality = stream.resolvedQuality
+        qualityLabel = stream.quality
+    }
+    /// Replaces only the media source. Playback intent is read now, so a pause
+    /// pressed while a quality request was in flight remains a pause.
+    func replaceStream(_ stream: StreamResponse) throws {
+        guard currentTrack != nil else { return }
+        let current = engine.currentTime().seconds
+        let resumeAt = pendingResumePosition ?? (current.isFinite ? max(0, current) : position)
+        try configureSources(stream.urls ?? [stream.url], resumeAt: resumeAt)
+        actualQuality = stream.resolvedQuality
+        qualityLabel = stream.quality
+    }
+    private func configureSources(_ urls: [URL], resumeAt: Double) throws {
         var seen: Set<URL> = []
-        sourceURLs = Array(urls.filter { ($0.isFileURL || $0.scheme == "https") && seen.insert($0).inserted }.prefix(8))
-        guard let first = sourceURLs.first else { throw MusicError.message("QQ 音乐未返回有效的安全音源。") }
-        sourceIndex = 0; isResolvingSource = false
+        let candidates = Array(urls.filter { ($0.isFileURL || $0.scheme == "https") && seen.insert($0).inserted }.prefix(8))
+        guard let first = candidates.first else { throw MusicError.message("QQ 音乐未返回有效的安全音源。") }
         let session = AVAudioSession.sharedInstance()
         // Let music coexist with audio from other windows and immersive apps.
         // System interruptions (calls, closing the window, etc.) still take priority.
         try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
         try session.setIsNowPlayingCandidate(true)
-        try session.setActive(true)
-        installSource(first, resumeAt: 0)
+        if playbackRequested, !isInterrupted { try session.setActive(true) }
+        sourceURLs = candidates; sourceIndex = 0; isResolvingSource = false
+        installSource(first, resumeAt: resumeAt)
     }
     private func installSource(_ url: URL, resumeAt: Double) {
         sourceGeneration = UUID(); sourceWatchdog?.cancel()
@@ -183,11 +212,33 @@ final class PlayerController {
                 if failed { self.advanceSource(failedItem: identifier) }
             }
         }
+        // A running AVPlayer keeps its rate when replacing the item. Pause
+        // until the preserved seek finishes to avoid a burst from the start.
+        engine.pause()
         engine.replaceCurrentItem(with: item)
         recordPlaybackEvent("source-installed")
-        if resumeAt > 0 { engine.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600)) }
-        if playbackRequested, !isInterrupted { engine.play(); startSourceWatchdog(generation: generation, item: ObjectIdentifier(item)) }
+        if resumeAt > 0 {
+            pendingResumePosition = resumeAt; position = resumeAt
+            let identifier = ObjectIdentifier(item)
+            if playbackRequested, !isInterrupted { startSourceWatchdog(generation: generation, item: identifier) }
+            engine.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, generation == self.sourceGeneration,
+                          let current = self.engine.currentItem, ObjectIdentifier(current) == identifier else { return }
+                    self.pendingResumePosition = nil
+                    self.playInstalledSource(generation: generation, item: current)
+                }
+            }
+        } else {
+            pendingResumePosition = nil
+            playInstalledSource(generation: generation, item: item)
+        }
         updateNowPlaying()
+    }
+    private func playInstalledSource(generation: UUID, item: AVPlayerItem) {
+        guard playbackRequested, !isInterrupted else { return }
+        engine.play()
+        startSourceWatchdog(generation: generation, item: ObjectIdentifier(item))
     }
     private func startSourceWatchdog(generation: UUID, item: ObjectIdentifier) {
         sourceWatchdog?.cancel()
@@ -204,7 +255,7 @@ final class PlayerController {
         recordPlaybackEvent("source-fallback")
         if sourceIndex + 1 < sourceURLs.count {
             sourceIndex += 1
-            installSource(sourceURLs[sourceIndex], resumeAt: position)
+            installSource(sourceURLs[sourceIndex], resumeAt: pendingResumePosition ?? position)
         } else {
             fail("暂时无法连接可用的 QQ 音乐音频线路，请检查网络后重试。")
         }
@@ -236,7 +287,9 @@ final class PlayerController {
             if let currentTrack { onSelect?(currentTrack) }; return
         }
         do {
-            try AVAudioSession.sharedInstance().setActive(true); isInterrupted = false; engine.play()
+            try AVAudioSession.sharedInstance().setActive(true); isInterrupted = false
+            if pendingResumePosition != nil { isLoading = true; return }
+            engine.play()
             if let item = engine.currentItem { startSourceWatchdog(generation: sourceGeneration, item: ObjectIdentifier(item)) }
         }
         catch { fail(error.localizedDescription) }
@@ -271,6 +324,7 @@ final class PlayerController {
         sourceWatchdog?.cancel(); sourceGeneration = UUID(); sourceURLs = []; isResolvingSource = false
         playbackRequested = false; shouldResume = false; isInterrupted = false
         engine.pause(); engine.replaceCurrentItem(with: nil); currentTrack = nil
+        actualQuality = nil; qualityLabel = "音质"; pendingResumePosition = nil
         queue = []; lyrics = []; position = 0; duration = 0; isPlaying = false; isLoading = false
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }

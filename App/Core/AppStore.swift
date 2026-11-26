@@ -24,6 +24,13 @@ final class AppStore {
     var showSettings = false
     var showQueue = false
     var showNowPlaying = false
+    var theme: AppTheme = AppTheme(rawValue: UserDefaults.standard.string(forKey: "appearance.theme") ?? "") ?? .mint {
+        didSet { UserDefaults.standard.set(theme.rawValue, forKey: "appearance.theme") }
+    }
+    private(set) var preferredAudioQuality: AudioQuality = AudioQuality(rawValue: UserDefaults.standard.string(forKey: "playback.audioQuality") ?? "") ?? .standard
+    private(set) var availableAudioQualities: [AudioQuality] = []
+    private(set) var isChangingAudioQuality = false
+    private(set) var isResolvingPlayback = false
     var selectedPlaylist: MusicPlaylist?
     var playlistTracks: [Track] = []
     var isPlaylistLoading = false
@@ -38,6 +45,7 @@ final class AppStore {
     @ObservationIgnored private var api: QQMusicClient
     @ObservationIgnored private let vault = CredentialVault()
     @ObservationIgnored private var playbackRequest = UUID()
+    @ObservationIgnored private var audioQualityRequest = UUID()
     @ObservationIgnored private var searchRequest = UUID()
     @ObservationIgnored private var playlistRequest = UUID()
     @ObservationIgnored private var homeRequest = UUID()
@@ -133,6 +141,8 @@ final class AppStore {
     }
     private func invalidateAccountRequests() {
         sessionRevision = UUID(); playbackRequest = UUID(); searchRequest = UUID()
+        audioQualityRequest = UUID(); availableAudioQualities = []
+        isChangingAudioQuality = false; isResolvingPlayback = false
         playlistRequest = UUID(); homeRequest = UUID(); pendingLikes.removeAll()
         isLoading = false
     }
@@ -452,23 +462,39 @@ final class AppStore {
     }
     func play(_ track: Track, context: [Track] = []) async {
         let requestID = UUID(); playbackRequest = requestID
+        audioQualityRequest = UUID(); availableAudioQualities = []
+        isChangingAudioQuality = false; isResolvingPlayback = true
+        defer { if playbackRequest == requestID { isResolvingPlayback = false } }
         let revision = sessionRevision
         let client = api
         player.prepare(track, context: context)
         do {
-            let urls: [URL]
+            let stream: StreamResponse?
             if isDemo {
                 guard let resource = track.demoResource, let local = Bundle.main.url(forResource: resource, withExtension: "wav") else {
                     throw MusicError.message("找不到体验音频，请检查 App 资源是否完整。")
                 }
-                urls = [local]
+                try player.load(urls: [local])
+                stream = nil
             } else {
-                let stream = try await client.stream(track: track)
-                guard ["https", "http"].contains(stream.url.scheme?.lowercased() ?? "") else { throw MusicError.message("音源地址无效。") }
-                urls = stream.urls ?? [stream.url]
+                // A preference change during resolution applies to this track as well.
+                var requestedQuality = preferredAudioQuality
+                var resolvedStream = try await client.stream(track: track, quality: requestedQuality)
+                guard playbackRequest == requestID, revision == sessionRevision, api === client else { return }
+                while requestedQuality != preferredAudioQuality {
+                    requestedQuality = preferredAudioQuality
+                    resolvedStream = try await client.stream(track: track, quality: requestedQuality)
+                    guard playbackRequest == requestID, revision == sessionRevision, api === client else { return }
+                }
+                stream = resolvedStream
             }
             guard playbackRequest == requestID, revision == sessionRevision, api === client else { return }
-            try player.load(urls: urls)
+            if let stream {
+                try player.load(stream: stream)
+                availableAudioQualities = stream.availableQualities ?? []
+                if let notice = stream.qualityNotice { toastMessage = notice }
+            }
+            isResolvingPlayback = false
             recentTracks.removeAll { $0.id == track.id }; recentTracks.insert(track, at: 0)
             recentTracks = Array(recentTracks.prefix(100)); saveTracks(recentTracks, key: historyKey)
             if isDemo { player.lyrics = DemoCatalog.lyrics }
@@ -482,6 +508,30 @@ final class AppStore {
         } catch {
             guard playbackRequest == requestID, revision == sessionRevision, api === client else { return }
             player.fail(error.localizedDescription); handle(error)
+        }
+    }
+    func changeAudioQuality(to quality: AudioQuality) async {
+        preferredAudioQuality = quality
+        UserDefaults.standard.set(quality.rawValue, forKey: "playback.audioQuality")
+        // The in-flight play operation resolves the latest preference before loading.
+        guard !isDemo, !isResolvingPlayback, let track = player.currentTrack else { return }
+        let requestID = UUID(); audioQualityRequest = requestID
+        let playbackID = playbackRequest
+        let revision = sessionRevision
+        let client = api
+        isChangingAudioQuality = true
+        defer { if audioQualityRequest == requestID { isChangingAudioQuality = false } }
+        do {
+            let stream = try await client.stream(track: track, quality: quality)
+            guard audioQualityRequest == requestID, playbackRequest == playbackID,
+                  revision == sessionRevision, api === client, player.currentTrack?.id == track.id else { return }
+            try player.replaceStream(stream)
+            availableAudioQualities = stream.availableQualities ?? []
+            if let notice = stream.qualityNotice { toastMessage = notice }
+        } catch {
+            guard audioQualityRequest == requestID, playbackRequest == playbackID,
+                  revision == sessionRevision, api === client, player.currentTrack?.id == track.id else { return }
+            handle(error)
         }
     }
     func dismissError() { errorMessage = nil }

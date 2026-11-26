@@ -7,7 +7,8 @@ struct SoundIsleApp: App {
         WindowGroup {
             AppContainer()
                 .environment(store)
-                .tint(.accentMint)
+                .environment(\.soundIsleTheme, store.theme)
+                .tint(store.theme.accent)
                 .task {
                     await store.start()
 #if DEBUG

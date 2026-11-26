@@ -181,26 +181,42 @@ final class QQMusicClient {
         _ = try await writeSongs(dirID: 201, tid: 0, songs: [song], remove: !liked)
     }
 
-    func stream(track: Track) async throws -> StreamResponse {
+    func stream(track: Track, quality: AudioQuality = .standard) async throws -> StreamResponse {
         _ = try requireCredential()
         let song = try await songRecord(track.id)
         let media = song.dict("file").string("media_mid")
-        let name = media.isEmpty ? "M500\(track.id)\(track.id).mp3" : "M500\(media).mp3"
+        let qualities = AudioQuality.allCases
+        let names = qualities.map { $0.filename(songMID: track.id, mediaMID: media) }
+        let guid = Self.guid()
+        // Same upstream batch request as song.get_song_urls: authorization is
+        // evaluated independently for each ordinary (non-encrypted) file.
         let result = try await cgi(module: "music.vkey.GetVkey", method: "UrlGetVkey",
-            param: ["uin": credential?.musicID ?? "0", "filename": [name], "guid": Self.guid(),
-                    "songmid": [track.id], "songtype": [song.int("type")], "ctx": 0])
-        guard let first = result.array("midurlinfo").first, first.int("result", default: -1) == 0,
-              !first.string("purl").isEmpty else {
+            param: ["uin": credential?.musicID ?? "0", "filename": names, "guid": guid,
+                    "songmid": Array(repeating: track.id, count: qualities.count),
+                    "songtype": Array(repeating: song.int("type"), count: qualities.count), "ctx": 0])
+        let dispatch = try await cgi(module: "music.audioCdnDispatch.cdnDispatch", method: "GetCdnDispatch",
+            param: ["guid": guid, "uid": "0", "use_new_domain": 1, "use_ipv6": 1])
+        let hosts = dispatch["sip"] as? [String] ?? []
+        var sources: [AudioQuality: [URL]] = [:]
+        for item in result.array("midurlinfo") {
+            guard item.int("result", default: -1) == 0, !item.string("purl").isEmpty else { continue }
+            let candidates = QQMediaEndpoint.candidates(path: item.string("purl"), roots: hosts)
+            // Infer from the returned file so an upstream fallback cannot be
+            // advertised as lossless merely because lossless was requested.
+            guard let filename = candidates.first?.lastPathComponent,
+                  let actual = AudioQuality(filename: filename) else { continue }
+            if sources[actual] == nil { sources[actual] = candidates }
+        }
+        guard let resolved = quality.fallbackOrder.first(where: { sources[$0]?.isEmpty == false }),
+              let candidates = sources[resolved] else {
             throw MusicError.message("这首歌暂不可播放，请检查会员权益、版权地区或设备限制。")
         }
-        let dispatch = try await cgi(module: "music.audioCdnDispatch.cdnDispatch", method: "GetCdnDispatch",
-            param: ["guid": Self.guid(), "uid": "0", "use_new_domain": 1, "use_ipv6": 1])
-        let hosts = dispatch["sip"] as? [String] ?? []
-        let candidates = QQMediaEndpoint.candidates(path: first.string("purl"), roots: hosts)
         guard let preferred = candidates.first else {
             throw MusicError.message("QQ 音乐没有提供可用的音频地址。")
         }
-        return StreamResponse(url: preferred, quality: "MP3 · 128 kbps", urls: candidates)
+        return StreamResponse(url: preferred, quality: resolved.streamLabel, urls: candidates,
+            requestedQuality: quality, resolvedQuality: resolved,
+            availableQualities: qualities.filter { sources[$0]?.isEmpty == false })
     }
 
     func lyrics(track: Track) async throws -> LyricsResponse {

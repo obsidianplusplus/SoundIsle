@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct RootView: View {
+    @Environment(\.soundIsleTheme) private var theme
     @Environment(AppStore.self) private var store
 
     var body: some View {
@@ -18,7 +19,7 @@ struct RootView: View {
             }
         }
         .navigationSplitViewStyle(.balanced)
-        .tint(Color.accentMint)
+        .tint(theme.accent)
     }
 
     private var sidebar: some View {
@@ -40,8 +41,8 @@ struct RootView: View {
                             }
                         }
                         .padding(.horizontal, 18).padding(.vertical, 15)
-                        .foregroundStyle(store.selectedSection == section ? Color.accentMint : Color.primary.opacity(0.73))
-                        .background(store.selectedSection == section ? Color.accentMint.opacity(0.11) : .clear, in: RoundedRectangle(cornerRadius: 16))
+                        .foregroundStyle(store.selectedSection == section ? theme.accent : Color.primary.opacity(0.73))
+                        .background(store.selectedSection == section ? theme.accent.opacity(0.11) : .clear, in: RoundedRectangle(cornerRadius: 16))
                         .contentShape(RoundedRectangle(cornerRadius: 16))
                     }
                     .buttonStyle(.plain).hoverEffect()
@@ -53,7 +54,7 @@ struct RootView: View {
             Spacer(minLength: 24)
             VStack(alignment: .leading, spacing: 16) {
                 HStack(spacing: 8) {
-                    Circle().fill(store.isAuthenticated ? Color.accentMint : Color.secondary).frame(width: 6, height: 6)
+                    Circle().fill(store.isAuthenticated ? theme.accent : Color.secondary).frame(width: 6, height: 6)
                     Text(store.isAuthenticated ? "QQ 音乐已登录" : "正在体验声屿").font(.caption).foregroundStyle(.secondary)
                 }
                 Button {
@@ -61,10 +62,16 @@ struct RootView: View {
                     else { store.showLogin = true }
                 } label: {
                     HStack(spacing: 11) {
-                        Image(systemName: store.isAuthenticated ? "person.crop.circle.fill" : "person.crop.circle")
-                            .font(.system(size: 31, weight: .light)).foregroundStyle(Color.accentMint)
+                        if store.isAuthenticated {
+                            AccountAvatar(url: store.profile?.avatarURL, size: 40)
+                        } else {
+                            Image(systemName: "person.crop.circle")
+                                .font(.system(size: 34, weight: .light))
+                                .foregroundStyle(theme.accent)
+                                .frame(width: 40, height: 40)
+                        }
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(store.isAuthenticated ? store.nickname : "登录 QQ 音乐").font(.subheadline.weight(.medium)).lineLimit(1)
+                            Text(store.isAuthenticated ? store.nickname : "登录 QQ 音乐").font(.subheadline.weight(.medium)).lineLimit(1).truncationMode(.tail)
                             Text(store.isAuthenticated ? "查看我的音乐" : "手机号快捷登录").font(.caption2).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 0)
@@ -97,9 +104,9 @@ struct RootView: View {
                 .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
             Spacer()
             if store.isDemo {
-                Text("体验模式").font(.caption.weight(.medium)).foregroundStyle(Color.accentMint)
+                Text("体验模式").font(.caption.weight(.medium)).foregroundStyle(theme.accent)
                     .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(Color.accentMint.opacity(0.09), in: Capsule())
+                    .background(theme.accent.opacity(0.09), in: Capsule())
             }
             Button { store.selectedSection = .search; store.selectedPlaylist = nil } label: {
                 Image(systemName: "magnifyingglass").frame(width: 38, height: 38)
@@ -124,6 +131,7 @@ struct RootView: View {
 }
 
 struct DiscoverView: View {
+    @Environment(\.soundIsleTheme) private var theme
     @Environment(AppStore.self) private var store
 
     var body: some View {
@@ -160,8 +168,8 @@ struct DiscoverView: View {
             HStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 18) {
                     HStack(spacing: 7) {
-                        Circle().fill(Color.accentMint).frame(width: 5, height: 5)
-                        Text(store.isDemo ? "SOUND ISLE SELECTED" : "QQ MUSIC SELECTED").font(.system(size: 10, weight: .semibold)).tracking(2.2).foregroundStyle(Color.accentMint)
+                        Circle().fill(theme.accent).frame(width: 5, height: 5)
+                        Text(store.isDemo ? "SOUND ISLE SELECTED" : "QQ MUSIC SELECTED").font(.system(size: 10, weight: .semibold)).tracking(2.2).foregroundStyle(theme.accent)
                     }
                     Text(playlist?.title ?? "让好音乐\n留在此刻")
                         .font(.system(size: 35, weight: .semibold)).tracking(-0.8)
@@ -175,7 +183,7 @@ struct DiscoverView: View {
                         } label: {
                             Label("即刻聆听", systemImage: "play.fill").font(.subheadline.weight(.semibold)).padding(.horizontal, 8).padding(.vertical, 2)
                         }
-                        .buttonStyle(.borderedProminent).tint(Color.accentMint).foregroundStyle(Color(red: 0.12, green: 0.25, blue: 0.17))
+                        .buttonStyle(.borderedProminent).tint(theme.accent).foregroundStyle(theme.onAccent)
                         .disabled(store.recommendedTracks.isEmpty)
                         .accessibilityIdentifier("discover.play")
                         if let playlist {
@@ -294,6 +302,7 @@ struct PlaylistCard: View {
 }
 
 struct SearchView: View {
+    @Environment(\.soundIsleTheme) private var theme
     @Environment(AppStore.self) private var store
     @FocusState private var searchFocused: Bool
 
@@ -317,7 +326,7 @@ struct SearchView: View {
                             .buttonStyle(.plain).accessibilityLabel("清除搜索")
                     }
                     Button("搜索") { searchFocused = false; Task { await store.search() } }
-                        .buttonStyle(.borderedProminent).tint(Color.accentMint)
+                        .buttonStyle(.borderedProminent).tint(theme.accent).foregroundStyle(theme.onAccent)
                         .disabled(store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 .padding(12).padding(.leading, 6)
@@ -378,6 +387,7 @@ private enum LibraryCollection: String, Identifiable {
 }
 
 struct LibraryView: View {
+    @Environment(\.soundIsleTheme) private var theme
     @Environment(AppStore.self) private var store
     @State private var filter = LibraryFilter.all
     @State private var collection: LibraryCollection?
@@ -407,7 +417,7 @@ struct LibraryView: View {
                 }
                 HStack(spacing: 16) {
                     collectionCard(title: "我喜欢的音乐", subtitle: "\(store.likedTracks.count)\(store.likesHasMore ? "+" : "") 首心动", symbol: "heart.fill", color: Color(red: 0.91, green: 0.55, blue: 0.57)) { collection = .liked }
-                    collectionCard(title: "最近播放", subtitle: "\(store.recentTracks.count) 首聆听足迹", symbol: "clock.arrow.circlepath", color: .accentMint) { collection = .recent }
+                    collectionCard(title: "最近播放", subtitle: "\(store.recentTracks.count) 首聆听足迹", symbol: "clock.arrow.circlepath", color: theme.accent) { collection = .recent }
                 }
                 HStack {
                     Text("我的歌单").font(.title3.weight(.semibold))
@@ -475,6 +485,7 @@ struct LibraryView: View {
 }
 
 private struct TrackCollectionView: View {
+    @Environment(\.soundIsleTheme) private var theme
     @Environment(\.dismiss) private var dismiss
     @Environment(AppStore.self) private var store
     var title: String
@@ -495,7 +506,7 @@ private struct TrackCollectionView: View {
             }
             if let track = tracks.first {
                 Button("播放全部", systemImage: "play.fill") { Task { await store.play(track, context: tracks) } }
-                    .buttonStyle(.borderedProminent).tint(Color.accentMint)
+                    .buttonStyle(.borderedProminent).tint(theme.accent).foregroundStyle(theme.onAccent)
                 ScrollView {
                     LazyVStack(spacing: 5) {
                         ForEach(Array(tracks.enumerated()), id: \.element.id) { index, item in TrackRow(track: item, index: index, context: tracks) }
@@ -524,6 +535,7 @@ private struct TrackCollectionView: View {
 }
 
 struct PlaylistDetailView: View {
+    @Environment(\.soundIsleTheme) private var theme
     @Environment(AppStore.self) private var store
     var playlist: MusicPlaylist
 
@@ -542,7 +554,7 @@ struct PlaylistDetailView: View {
                         Button("播放全部", systemImage: "play.fill") {
                             if let first = store.playlistTracks.first { Task { await store.play(first, context: store.playlistTracks) } }
                         }
-                        .buttonStyle(.borderedProminent).tint(Color.accentMint)
+                        .buttonStyle(.borderedProminent).tint(theme.accent).foregroundStyle(theme.onAccent)
                         .disabled(store.playlistTracks.isEmpty || store.isPlaylistLoading)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -577,6 +589,7 @@ struct PlaylistDetailView: View {
 }
 
 struct ProfileView: View {
+    @Environment(\.soundIsleTheme) private var theme
     @Environment(AppStore.self) private var store
 
     var body: some View {
@@ -609,18 +622,7 @@ struct ProfileView: View {
 
     private var profileHeader: some View {
         HStack(spacing: 22) {
-            ZStack {
-                Circle().fill(Color.accentMint.opacity(0.12))
-                if let url = store.profile?.avatarURL {
-                    AsyncImage(url: url) { image in image.resizable().scaledToFill() } placeholder: {
-                        Image(systemName: "person.crop.circle").font(.system(size: 58, weight: .ultraLight)).foregroundStyle(Color.accentMint)
-                    }
-                    .clipShape(Circle())
-                } else {
-                    Image(systemName: "person.crop.circle").font(.system(size: 58, weight: .ultraLight)).foregroundStyle(Color.accentMint)
-                }
-            }
-            .frame(width: 98, height: 98)
+            AccountAvatar(url: store.profile?.avatarURL, size: 98)
             VStack(alignment: .leading, spacing: 10) {
                 Text(store.isAuthenticated ? store.nickname : "你好，听歌的人").font(.system(size: 29, weight: .semibold)).lineLimit(2)
                 Text(store.isAuthenticated ? "好音乐，让生活多一点共鸣" : "登录 QQ 音乐，让熟悉的收藏与你相伴")
@@ -631,7 +633,7 @@ struct ProfileView: View {
                     FeaturePill(title: "QQ 音乐已登录", symbol: "checkmark.circle")
                 } else {
                     Button("手机号登录", systemImage: "iphone") { store.showLogin = true }
-                        .buttonStyle(.borderedProminent).tint(Color.accentMint)
+                        .buttonStyle(.borderedProminent).tint(theme.accent).foregroundStyle(theme.onAccent)
                         .accessibilityIdentifier("profile.login")
                 }
             }
@@ -653,7 +655,7 @@ struct ProfileView: View {
     private func profileAction(title: String, subtitle: String, symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 16) {
-                Image(systemName: symbol).font(.system(size: 20, weight: .regular)).foregroundStyle(Color.accentMint).frame(width: 32)
+                Image(systemName: symbol).font(.system(size: 20, weight: .regular)).foregroundStyle(theme.accent).frame(width: 32)
                 VStack(alignment: .leading, spacing: 5) {
                     Text(title).font(.body).foregroundStyle(.primary)
                     Text(subtitle).font(.caption).foregroundStyle(.secondary)
@@ -669,13 +671,14 @@ struct ProfileView: View {
 }
 
 private struct ProfileStat: View {
+    @Environment(\.soundIsleTheme) private var theme
     var value: String
     var label: String
     var symbol: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Image(systemName: symbol).foregroundStyle(Color.accentMint)
+            Image(systemName: symbol).foregroundStyle(theme.accent)
             Text(value).font(.title.weight(.semibold)).monospacedDigit()
             Text(label).font(.caption).foregroundStyle(.secondary)
         }

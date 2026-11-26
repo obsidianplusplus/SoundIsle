@@ -2,6 +2,7 @@ import SwiftUI
 import WebKit
 
 struct PhoneLoginView: View {
+    @Environment(\.soundIsleTheme) private var theme
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var phone = ""
@@ -76,8 +77,8 @@ struct PhoneLoginView: View {
                     .padding(.vertical, 8)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(.accentMint)
-                .foregroundStyle(.black.opacity(0.9))
+                .tint(theme.accent)
+                .foregroundStyle(theme.onAccent)
                 .disabled(!validPhone || !validCode || !acceptedTerms || store.isAuthenticating)
                 .accessibilityIdentifier("login.submit")
                 footer
@@ -89,9 +90,9 @@ struct PhoneLoginView: View {
         VStack(alignment: .leading, spacing: 15) {
             Image(systemName: "waveform")
                 .font(.system(size: 30, weight: .medium))
-                .foregroundStyle(Color.accentMint)
+                .foregroundStyle(theme.accent)
                 .frame(width: 64, height: 64)
-                .background(Color.accentMint.opacity(0.12), in: RoundedRectangle(cornerRadius: 20))
+                .background(theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 20))
             Text("让喜欢的音乐\n来到你身边。")
                 .font(.system(size: 32, weight: .semibold, design: .rounded))
                 .lineSpacing(3)
@@ -180,7 +181,7 @@ struct PhoneLoginView: View {
             } label: {
                 Image(systemName: acceptedTerms ? "checkmark.circle.fill" : "circle")
                     .font(.title3)
-                    .foregroundStyle(acceptedTerms ? Color.accentMint : Color.secondary)
+                    .foregroundStyle(acceptedTerms ? theme.accent : Color.secondary)
                     .frame(width: 36, height: 36)
             }
             .buttonStyle(.plain)
@@ -197,7 +198,7 @@ struct PhoneLoginView: View {
                 }
             }
             .font(.caption)
-            .tint(.accentMint)
+            .tint(theme.accent)
             .padding(.top, 2)
         }
     }
@@ -222,6 +223,7 @@ struct PhoneLoginView: View {
 }
 
 struct SettingsView: View {
+    @Environment(\.soundIsleTheme) private var theme
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
 
@@ -233,7 +235,7 @@ struct SettingsView: View {
                     HStack(spacing: 16) {
                         Image(systemName: "waveform.circle.fill")
                             .font(.system(size: 42))
-                            .foregroundStyle(Color.accentMint)
+                            .foregroundStyle(theme.accent)
                         VStack(alignment: .leading, spacing: 5) {
                             Text("声屿 Sound Isle").font(.headline)
                             Text("QQ 音乐第三方客户端 · visionOS 27")
@@ -244,11 +246,34 @@ struct SettingsView: View {
                     .padding(.vertical, 8)
                 }
                 Section("播放") {
+                    Picker("在线音质", selection: Binding(
+                        get: { store.preferredAudioQuality },
+                        set: { quality in Task { await store.changeAudioQuality(to: quality) } }
+                    )) {
+                        ForEach(AudioQuality.allCases) { quality in
+                            Text(quality.title).tag(quality)
+                        }
+                    }
+                    .disabled(store.isChangingAudioQuality || store.isResolvingPlayback)
+                    .accessibilityIdentifier("settings.audioQuality")
+                    if store.isChangingAudioQuality {
+                        HStack(spacing: 10) {
+                            ProgressView().controlSize(.small)
+                            Text("正在切换音质").font(.caption).foregroundStyle(.secondary)
+                        }
+                    } else if !store.isDemo, store.player.currentTrack != nil {
+                        LabeledContent("当前音源", value: store.player.qualityLabel)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(store.isDemo ? "为在线音乐保存音质偏好，体验音频保持原有音质。" : "高品质与无损音源的可用性取决于曲目与账号权益。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     HStack(spacing: 14) {
                         Image(systemName: "speaker.wave.2")
                         Slider(value: $player.volume, in: 0...1)
                             .accessibilityLabel("播放音量")
-                            .tint(.accentMint)
+                            .tint(theme.accent)
                     }
                     Toggle("随机播放", isOn: $player.shuffle)
                     Picker("循环方式", selection: $player.repeatMode) {
@@ -256,6 +281,12 @@ struct SettingsView: View {
                             Text(mode.title).tag(mode)
                         }
                     }
+                }
+                Section("主题颜色") {
+                    ThemePalettePicker(selection: Binding(
+                        get: { store.theme },
+                        set: { store.theme = $0 }
+                    ))
                 }
                 Section("账户") {
                     LabeledContent("当前身份", value: store.isAuthenticated ? store.nickname : "体验访客")

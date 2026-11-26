@@ -48,6 +48,61 @@ nonisolated final class SoundIsleUITests: XCTestCase {
         app.buttons["queue.done"].tap()
     }
 
+    @MainActor func testThemeQualityPreferencesAndLyricFollowing() {
+        let app = launchDemo()
+        app.buttons["播放与账号设置"].firstMatch.tap()
+        let violet = app.buttons["settings.theme.violet"]
+        XCTAssertTrue(violet.waitForExistence(timeout: 8))
+        let settingsScroll = app.collectionViews.firstMatch
+        XCTAssertTrue(settingsScroll.waitForExistence(timeout: 5), app.debugDescription)
+        for _ in 0..<4 where !violet.isHittable { settingsScroll.swipeUp(velocity: .slow) }
+        XCTAssertTrue(violet.isHittable)
+        violet.tap()
+        XCTAssertEqual(violet.value as? String, "已选中")
+        capture(app, "08-主题颜色")
+        app.buttons["完成"].firstMatch.tap()
+
+        // A fresh process must restore the preference, without touching an account.
+        app.terminate(); app.launch()
+        XCTAssertTrue(app.buttons["nav.discover"].waitForExistence(timeout: 15))
+        app.buttons["播放与账号设置"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["settings.theme.violet"].waitForExistence(timeout: 8))
+        XCTAssertEqual(app.buttons["settings.theme.violet"].value as? String, "已选中")
+        let quality = app.buttons["settings.audioQuality"].firstMatch
+        for _ in 0..<4 where !quality.isHittable { app.collectionViews.firstMatch.swipeDown(velocity: .slow) }
+        XCTAssertTrue(quality.waitForExistence(timeout: 5))
+        quality.tap()
+        XCTAssertTrue(app.buttons["臻品母带"].waitForExistence(timeout: 5))
+        app.buttons["臻品母带"].tap()
+        app.buttons["完成"].firstMatch.tap()
+
+        app.buttons["discover.play"].tap()
+        XCTAssertTrue(app.buttons["player.quality.compact"].waitForExistence(timeout: 5))
+        app.buttons["player.expand"].tap()
+        let active = app.buttons["lyrics.line.0.0"]
+        XCTAssertTrue(active.waitForExistence(timeout: 8))
+        expectation(for: NSPredicate(format: "value == %@", "当前歌词"), evaluatedWith: active)
+        waitForExpectations(timeout: 5)
+        capture(app, "09-动态歌词")
+
+        let lyrics = app.scrollViews["lyrics.scroll"]
+        lyrics.swipeUp()
+        let follow = app.buttons["lyrics.follow"]
+        XCTAssertTrue(follow.waitForExistence(timeout: 5))
+        follow.tap()
+        XCTAssertFalse(follow.exists)
+
+        // Seeking through the actual AVPlayer changes the selected lyric row.
+        lyrics.swipeUp()
+        let later = app.buttons["lyrics.line.16.0"]
+        XCTAssertTrue(later.waitForExistence(timeout: 5))
+        if !later.isHittable { lyrics.swipeUp() }
+        later.tap()
+        expectation(for: NSPredicate(format: "value == %@", "当前歌词"), evaluatedWith: later)
+        waitForExpectations(timeout: 5)
+        capture(app, "10-当前歌词切换")
+    }
+
     @MainActor func testLikeAndUnlikeLocalTrack() {
         let app = launchDemo()
         search("潮汐", in: app)

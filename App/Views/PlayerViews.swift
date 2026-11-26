@@ -2,6 +2,7 @@ import SwiftUI
 
 struct NowPlayingBar: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.soundIsleTheme) private var theme
 
     var body: some View {
         HStack(spacing: 20) {
@@ -13,7 +14,7 @@ struct NowPlayingBar: View {
                     store.toggleLike(track)
                 } label: {
                     Image(systemName: store.isLiked(track) ? "heart.fill" : "heart")
-                        .foregroundStyle(store.isLiked(track) ? Color.accentMint : .primary)
+                        .foregroundStyle(store.isLiked(track) ? theme.accent : .primary)
                 }
                 .accessibilityLabel(store.isLiked(track) ? "取消喜欢" : "喜欢这首歌")
                 .buttonStyle(.borderless)
@@ -25,7 +26,7 @@ struct NowPlayingBar: View {
                 Image(systemName: "list.bullet")
                     .overlay(alignment: .topTrailing) {
                         if !store.player.queue.isEmpty {
-                            Circle().fill(Color.accentMint).frame(width: 5, height: 5).offset(x: 5, y: -4)
+                            Circle().fill(theme.accent).frame(width: 5, height: 5).offset(x: 5, y: -4)
                         }
                     }
             }
@@ -65,13 +66,19 @@ struct NowPlayingBar: View {
                 .font(.system(size: 17, weight: .semibold))
                 .lineLimit(1)
                 .accessibilityIdentifier("player.bar.title")
-            Text(store.player.currentTrack?.artist ?? "挑选喜欢的声音，留一点时间给自己")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            HStack(spacing: 8) {
+                Text(store.player.currentTrack?.artist ?? "挑选喜欢的声音，留一点时间给自己")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if store.player.currentTrack != nil {
+                    AudioQualityMenu(compact: true)
+                        .fixedSize()
+                }
+            }
             if store.player.currentTrack != nil {
                 ProgressView(value: min(store.player.position, max(1, store.player.duration)), total: max(1, store.player.duration))
-                    .tint(.accentMint)
+                    .tint(theme.accent)
                     .frame(maxWidth: 245)
                     .accessibilityLabel("播放进度")
                     .accessibilityValue("\(DurationText.format(store.player.position))，共 \(DurationText.format(store.player.duration))")
@@ -83,6 +90,7 @@ struct NowPlayingBar: View {
 
 private struct TransportControls: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.soundIsleTheme) private var theme
     var compact = false
 
     var body: some View {
@@ -109,8 +117,8 @@ private struct TransportControls: View {
                     }
                 }
                 .frame(width: compact ? 46 : 68, height: compact ? 46 : 68)
-                .foregroundStyle(.black.opacity(0.9))
-                .background(Color.accentMint, in: Circle())
+                .foregroundStyle(theme.onAccent)
+                .background(theme.accent, in: Circle())
                 .contentShape(Circle())
             }
             .buttonStyle(.plain)
@@ -134,6 +142,7 @@ private struct TransportControls: View {
 
 struct NowPlayingView: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.soundIsleTheme) private var theme
     @Environment(\.dismiss) private var dismiss
     @State private var showLyrics = true
 
@@ -158,12 +167,13 @@ struct NowPlayingView: View {
                         .accessibilityIdentifier("player.nowPlaying.close")
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
+                    AudioQualityMenu()
                     Button {
                         showLyrics.toggle()
                     } label: {
                         Label(showLyrics ? "收起歌词" : "显示歌词", systemImage: "quote.bubble")
                     }
-                    .tint(showLyrics ? .accentMint : .primary)
+                    .tint(showLyrics ? theme.accent : .primary)
                     Button("播放队列", systemImage: "list.bullet") { store.showQueue = true }
                         .labelStyle(.iconOnly)
                         .accessibilityIdentifier("player.nowPlaying.queue")
@@ -188,7 +198,7 @@ struct NowPlayingView: View {
                         store.player.shuffle.toggle()
                     } label: {
                         Image(systemName: "shuffle")
-                            .foregroundStyle(store.player.shuffle ? Color.accentMint : .secondary)
+                            .foregroundStyle(store.player.shuffle ? theme.accent : .secondary)
                     }
                     .buttonStyle(.borderless)
                     .accessibilityLabel(store.player.shuffle ? "关闭随机播放" : "开启随机播放")
@@ -197,7 +207,7 @@ struct NowPlayingView: View {
                         store.player.repeatMode = store.player.repeatMode.next
                     } label: {
                         Image(systemName: store.player.repeatMode.symbol)
-                            .foregroundStyle(store.player.repeatMode == .off ? Color.secondary : .accentMint)
+                            .foregroundStyle(store.player.repeatMode == .off ? Color.secondary : theme.accent)
                     }
                     .buttonStyle(.borderless)
                     .accessibilityLabel(store.player.repeatMode.title)
@@ -229,7 +239,7 @@ struct NowPlayingView: View {
                 store.toggleLike(track)
             } label: {
                 Image(systemName: store.isLiked(track) ? "heart.fill" : "heart")
-                    .foregroundStyle(store.isLiked(track) ? Color.accentMint : .primary)
+                    .foregroundStyle(store.isLiked(track) ? theme.accent : .primary)
             }
             .buttonStyle(.borderless)
             .accessibilityLabel(store.isLiked(track) ? "取消喜欢" : "喜欢这首歌")
@@ -239,6 +249,7 @@ struct NowPlayingView: View {
 
 private struct PlaybackTimeline: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.soundIsleTheme) private var theme
     @State private var isScrubbing = false
     @State private var draftPosition: Double = 0
 
@@ -256,7 +267,7 @@ private struct PlaybackTimeline: View {
                     isScrubbing = editing
                 }
             )
-            .tint(.accentMint)
+            .tint(theme.accent)
             .accessibilityLabel("播放进度")
             .accessibilityIdentifier("player.seek")
             HStack {
@@ -272,6 +283,7 @@ private struct PlaybackTimeline: View {
 
 private struct VolumeControl: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.soundIsleTheme) private var theme
 
     var body: some View {
         @Bindable var player = store.player
@@ -287,66 +299,230 @@ private struct VolumeControl: View {
     }
 }
 
+private struct AudioQualityMenu: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.soundIsleTheme) private var theme
+    var compact = false
+
+    private var displayedTitle: String {
+        if store.isDemo { return "本机音频" }
+        if compact { return store.player.actualQuality?.title ?? "音质" }
+        return store.player.currentTrack == nil ? "音质偏好" : store.player.qualityLabel
+    }
+
+    var body: some View {
+        Menu {
+            if store.isDemo {
+                Text("体验模式使用随附的本机音频")
+                Text("登录后可选择在线歌曲的播放音质")
+            } else {
+                ForEach(AudioQuality.allCases) { quality in
+                    Button {
+                        Task { await store.changeAudioQuality(to: quality) }
+                    } label: {
+                        let available = isAvailable(quality)
+                        let title = available ? "\(quality.title) · \(quality.detail)" : "\(quality.title) · 当前歌曲不可用"
+                        if store.player.actualQuality == quality {
+                            Label(title, systemImage: "checkmark")
+                        } else {
+                            Text(title)
+                        }
+                    }
+                    .disabled(!isAvailable(quality) || store.isChangingAudioQuality || store.isResolvingPlayback)
+                }
+                if store.player.currentTrack == nil {
+                    Text("将用于下一首在线歌曲")
+                }
+            }
+        } label: {
+            HStack(spacing: compact ? 4 : 6) {
+                if store.isChangingAudioQuality {
+                    ProgressView().controlSize(.mini)
+                } else if !compact {
+                    Image(systemName: "waveform.path")
+                }
+                Text(displayedTitle)
+                if compact { Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)) }
+            }
+            .font(compact ? .system(size: 10, weight: .semibold) : .subheadline)
+            .foregroundStyle(theme.accent)
+            .padding(.horizontal, compact ? 8 : 0)
+            .padding(.vertical, compact ? 4 : 0)
+            .background(compact ? theme.accent.opacity(0.12) : .clear, in: Capsule())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(store.isDemo ? "本机体验音频" : "播放音质，\(store.player.qualityLabel)")
+        .accessibilityIdentifier(compact ? "player.quality.compact" : "player.quality")
+    }
+
+    private func isAvailable(_ quality: AudioQuality) -> Bool {
+        store.player.currentTrack == nil || store.availableAudioQualities.contains(quality)
+    }
+}
+
 private struct LyricsPanel: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.soundIsleTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var followsPlayback = true
 
     private var activeID: Double? {
         store.player.lyrics.last(where: { $0.time <= store.player.position })?.id
     }
 
+    // Position, scale and emphasis share one transition so a line hands off as a unit.
+    private var lineMotion: Animation {
+        .timingCurve(0.77, 0, 0.175, 1, duration: 0.25)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
+        VStack(alignment: .leading, spacing: 18) {
             HStack {
                 Label(store.isDemo ? "此刻的声音" : "歌词", systemImage: "quote.bubble")
                     .font(.subheadline.weight(.medium))
                 Spacer()
-                if store.isDemo {
-                    Text("器乐体验").font(.caption).foregroundStyle(.secondary)
-                }
+                Text(store.isDemo ? "器乐体验" : (followsPlayback ? "自动跟随" : "浏览歌词"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             if store.player.lyrics.isEmpty {
                 ContentUnavailableView("听见旋律的留白", systemImage: "music.note", description: Text("这首歌暂时没有可显示的歌词。"))
             } else {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 28) {
-                            ForEach(store.player.lyrics) { line in
-                                Button {
-                                    store.player.seek(to: line.time)
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 7) {
-                                        Text(line.text)
-                                            .font(.system(size: 26, weight: .semibold))
-                                            .foregroundStyle(line.id == activeID ? Color.primary : Color.secondary)
-                                        if let translation = line.translation, !translation.isEmpty {
-                                            Text(translation).font(.subheadline).foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.vertical, 5)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .id(line.id)
-                                .accessibilityLabel("\(line.text)，跳转到 \(DurationText.format(line.time))")
-                            }
-                        }
-                        .padding(.vertical, 60)
-                    }
-                    .scrollIndicators(.hidden)
-                    .onChange(of: activeID) { _, value in
-                        if let value { proxy.scrollTo(value, anchor: .center) }
-                    }
-                }
+                lyricScroll
             }
         }
         .padding(24)
         .background(.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 26))
     }
+
+    private var lyricScroll: some View {
+        GeometryReader { geometry in
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        ForEach(store.player.lyrics) { line in
+                            LyricRow(line: line, isActive: line.id == activeID, motion: lineMotion) {
+                                followsPlayback = true
+                                store.player.seek(to: line.time)
+                                center(line.id, using: proxy, animated: !reduceMotion)
+                            }
+                            .id(line.id)
+                        }
+                    }
+                    .padding(.vertical, max(80, geometry.size.height / 2 - 44))
+                }
+                .scrollIndicators(.hidden)
+                .accessibilityIdentifier("lyrics.scroll")
+                .mask {
+                    LinearGradient(stops: [
+                        .init(color: .clear, location: 0),
+                        .init(color: .black, location: 0.08),
+                        .init(color: .black, location: 0.88),
+                        .init(color: .clear, location: 1)
+                    ], startPoint: .top, endPoint: .bottom)
+                }
+                .onScrollPhaseChange { _, phase in
+                    // Programmatic .animating scrolls keep following; only a real drag takes over.
+                    if phase == .interacting { followsPlayback = false }
+                }
+                .onChange(of: activeID, initial: true) { previous, value in
+                    guard followsPlayback else { return }
+                    center(value ?? store.player.lyrics.first?.id, using: proxy,
+                           animated: previous != nil && previous != value && !reduceMotion)
+                }
+                .onChange(of: store.player.lyrics.count) { _, _ in
+                    guard followsPlayback else { return }
+                    center(activeID ?? store.player.lyrics.first?.id, using: proxy, animated: false)
+                }
+                .onChange(of: store.player.currentTrack?.id) { _, _ in
+                    followsPlayback = true
+                    center(activeID ?? store.player.lyrics.first?.id, using: proxy, animated: false)
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    Group {
+                        if !followsPlayback {
+                            Button {
+                                followsPlayback = true
+                                center(activeID ?? store.player.lyrics.first?.id, using: proxy, animated: !reduceMotion)
+                            } label: {
+                                Label("回到当前歌词", systemImage: "arrow.uturn.backward")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(theme.onAccent)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(theme.accent)
+                            .accessibilityIdentifier("lyrics.follow")
+                            .transition(.opacity)
+                        }
+                    }
+                    .animation(.easeOut(duration: 0.15), value: followsPlayback)
+                }
+            }
+        }
+    }
+
+    private func center(_ id: Double?, using proxy: ScrollViewProxy, animated: Bool) {
+        guard let id else { return }
+        if animated {
+            withAnimation(lineMotion) { proxy.scrollTo(id, anchor: .center) }
+        } else {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { proxy.scrollTo(id, anchor: .center) }
+        }
+    }
+}
+
+private struct LyricRow: View {
+    @Environment(\.soundIsleTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let line: LyricLine
+    let isActive: Bool
+    let motion: Animation
+    let select: () -> Void
+
+    var body: some View {
+        Button(action: select) {
+            HStack(alignment: .center, spacing: 12) {
+                Capsule()
+                    .fill(theme.accent)
+                    .frame(width: 3, height: 26)
+                    .opacity(isActive ? 1 : 0)
+                VStack(alignment: .leading, spacing: 10) {
+                    // Reserve the larger layout for every row. Scaling preserves wrapping and
+                    // keeps adjacent lines from jumping when the active lyric changes.
+                    Text(line.text)
+                        .font(.system(size: 32, weight: .semibold))
+                        .lineSpacing(6)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let translation = line.translation, !translation.isEmpty {
+                        Text(translation)
+                            .font(.system(size: 17, weight: .medium))
+                            .lineSpacing(4)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .scaleEffect(isActive ? 1 : 0.82, anchor: .leading)
+                .opacity(isActive ? 1 : 0.48)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+            .animation(reduceMotion ? nil : motion, value: isActive)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(line.text)，跳转到 \(DurationText.format(line.time))")
+        .accessibilityValue(isActive ? "当前歌词" : "")
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+        .accessibilityIdentifier("lyrics.line.\(line.id)")
+    }
 }
 
 struct QueueView: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.soundIsleTheme) private var theme
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -377,6 +553,7 @@ struct QueueView: View {
 
 private struct QueueTrackRow: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.soundIsleTheme) private var theme
     let track: Track
 
     private var isCurrent: Bool { store.player.currentTrack?.id == track.id }
@@ -391,12 +568,12 @@ private struct QueueTrackRow: View {
                         .frame(width: 48, height: 48)
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                     VStack(alignment: .leading, spacing: 5) {
-                        Text(track.title).font(.subheadline.weight(.medium)).foregroundStyle(isCurrent ? Color.accentMint : .primary).lineLimit(1)
+                        Text(track.title).font(.subheadline.weight(.medium)).foregroundStyle(isCurrent ? theme.accent : .primary).lineLimit(1)
                         Text(track.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Spacer()
                     if isCurrent {
-                        Image(systemName: store.player.isPlaying ? "waveform" : "pause.fill").foregroundStyle(Color.accentMint)
+                        Image(systemName: store.player.isPlaying ? "waveform" : "pause.fill").foregroundStyle(theme.accent)
                     }
                     Text(track.durationLabel).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }

@@ -7,6 +7,11 @@ enum AppSection: String, CaseIterable, Identifiable {
     var symbol: String { switch self { case .discover: "sparkles"; case .search: "magnifyingglass"; case .library: "square.stack"; case .profile: "person.crop.circle" } }
 }
 
+enum AppTheme: String, CaseIterable, Identifiable, Codable, Sendable {
+    case mint, ocean, sky, violet, rose, amber, coral, pearl
+    var id: String { rawValue }
+}
+
 struct Track: Codable, Identifiable, Hashable, Sendable {
     let id: String
     var title: String
@@ -50,7 +55,79 @@ struct PlaylistsResponse: Codable, Sendable { var playlists: [MusicPlaylist] }
 struct TracksResponse: Codable, Sendable { var tracks: [Track]; var hasMore: Bool? = nil; var nextPage: Int? = nil }
 struct PlaylistResponse: Codable, Sendable { var playlist: MusicPlaylist; var tracks: [Track]; var hasMore: Bool? = nil; var nextPage: Int? = nil }
 struct SearchResponse: Codable, Sendable { var tracks: [Track]; var hasMore: Bool }
-struct StreamResponse: Codable, Sendable { var url: URL; var quality: String; var urls: [URL]? = nil }
+/// Unencrypted formats supported by both QQ's URL service and AVPlayer.
+enum AudioQuality: String, Codable, CaseIterable, Identifiable, Sendable {
+    case dataSaver, standard, high, lossless, premium, master
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .dataSaver: "流畅"
+        case .standard: "标准"
+        case .high: "高品质"
+        case .lossless: "无损"
+        case .premium: "臻品音质"
+        case .master: "臻品母带"
+        }
+    }
+    var detail: String {
+        switch self {
+        case .dataSaver: "AAC · 96 kbps"
+        case .standard: "MP3 · 128 kbps"
+        case .high: "MP3 · 320 kbps"
+        case .lossless: "FLAC · 无损"
+        case .premium: "FLAC · 臻品"
+        case .master: "FLAC · 母带"
+        }
+    }
+    var streamLabel: String { "\(title) · \(detail)" }
+    var fallbackOrder: [Self] {
+        switch self {
+        case .dataSaver: [.dataSaver]
+        case .standard: [.standard, .dataSaver]
+        case .high: [.high, .standard, .dataSaver]
+        case .lossless: [.lossless, .high, .standard, .dataSaver]
+        case .premium: [.premium, .lossless, .high, .standard, .dataSaver]
+        case .master: [.master, .premium, .lossless, .high, .standard, .dataSaver]
+        }
+    }
+    func filename(songMID: String, mediaMID: String) -> String {
+        let stem = mediaMID.isEmpty ? songMID + songMID : mediaMID
+        return switch self {
+        case .dataSaver: "C400\(stem).m4a"
+        case .standard: "M500\(stem).mp3"
+        case .high: "M800\(stem).mp3"
+        case .lossless: "F000\(stem).flac"
+        case .premium: "Q000\(stem).flac"
+        case .master: "AI00\(stem).flac"
+        }
+    }
+    init?(filename: String) {
+        let name = filename.uppercased()
+        if name.hasPrefix("C400"), name.hasSuffix(".M4A") { self = .dataSaver }
+        else if name.hasPrefix("M500"), name.hasSuffix(".MP3") { self = .standard }
+        else if name.hasPrefix("M800"), name.hasSuffix(".MP3") { self = .high }
+        else if name.hasPrefix("F000"), name.hasSuffix(".FLAC") { self = .lossless }
+        else if name.hasPrefix("Q000"), name.hasSuffix(".FLAC") { self = .premium }
+        else if name.hasPrefix("AI00"), name.hasSuffix(".FLAC") { self = .master }
+        else { return nil }
+    }
+}
+
+struct StreamResponse: Codable, Sendable {
+    var url: URL
+    /// Describes the returned file, never just the user's preference.
+    var quality: String
+    var urls: [URL]? = nil
+    var requestedQuality: AudioQuality? = nil
+    var resolvedQuality: AudioQuality? = nil
+    var availableQualities: [AudioQuality]? = nil
+
+    var qualityNotice: String? {
+        guard let requestedQuality, let resolvedQuality, requestedQuality != resolvedQuality else { return nil }
+        return "\(requestedQuality.title)音源暂不可用，已使用\(resolvedQuality.title)播放。"
+    }
+}
 struct LyricsResponse: Codable, Sendable { var lines: [LyricLine] }
 struct SMSChallenge: Codable, Sendable {
     var status: String

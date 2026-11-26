@@ -84,7 +84,7 @@ struct ProbeCredential { var musicID: String }
     func addToPlaylist(track: Track, playlist: MusicPlaylist) async throws {}
     func removeFromPlaylist(track: Track, playlist: MusicPlaylist) async throws {}
     func setLike(track: Track, liked: Bool) async throws {}
-    func stream(track: Track) async throws -> StreamResponse {
+    func stream(track: Track, quality: AudioQuality = .standard) async throws -> StreamResponse {
         StreamResponse(url: URL(string: "https://qq.com/offline-fixture")!, quality: "Offline fixture")
     }
     func lyrics(track: Track) async throws -> LyricsResponse { LyricsResponse(lines: []) }
@@ -93,10 +93,13 @@ struct ProbeCredential { var musicID: String }
 @MainActor final class PlayerController {
     var onSelect: ((Track) -> Void)?
     var lyrics: [LyricLine] = []
-    func stop() {}
-    func prepare(_ track: Track, context: [Track]) {}
+    var currentTrack: Track?
+    func stop() { currentTrack = nil }
+    func prepare(_ track: Track, context: [Track]) { currentTrack = track }
     func load(url: URL) throws {}
     func load(urls: [URL]) throws {}
+    func load(stream: StreamResponse) throws {}
+    func replaceStream(_ stream: StreamResponse) throws {}
     func fail(_ message: String) {}
 }
 

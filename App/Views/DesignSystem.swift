@@ -1,7 +1,6 @@
 import SwiftUI
 
 extension Color {
-    static let accentMint = Color(red: 0.72, green: 0.95, blue: 0.57)
     static let isleSoftText = Color.primary.opacity(0.62)
 }
 
@@ -91,15 +90,16 @@ struct AlbumArtwork: View {
 }
 
 struct IsleBrand: View {
+    @Environment(\.soundIsleTheme) private var theme
     var compact = false
 
     var body: some View {
         HStack(spacing: 12) {
             ZStack {
-                RoundedRectangle(cornerRadius: 15).fill(Color.accentMint)
+                RoundedRectangle(cornerRadius: 15).fill(theme.accent)
                 Image(systemName: "waveform.path")
                     .font(.system(size: 25, weight: .medium))
-                    .foregroundStyle(Color(red: 0.13, green: 0.27, blue: 0.19))
+                    .foregroundStyle(theme.onAccent)
             }
             .frame(width: compact ? 40 : 48, height: compact ? 40 : 48)
             VStack(alignment: .leading, spacing: 3) {
@@ -142,6 +142,7 @@ struct SectionHeading: View {
 }
 
 struct IsleEmptyState: View {
+    @Environment(\.soundIsleTheme) private var theme
     var symbol: String
     var title: String
     var message: String
@@ -152,12 +153,12 @@ struct IsleEmptyState: View {
         VStack(spacing: 16) {
             Image(systemName: symbol)
                 .font(.system(size: 42, weight: .light))
-                .foregroundStyle(Color.accentMint)
+                .foregroundStyle(theme.accent)
                 .frame(height: 58)
             Text(title).font(.title3.weight(.semibold))
             Text(message).font(.body).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 420)
             if let actionTitle, let action {
-                Button(actionTitle, action: action).buttonStyle(.borderedProminent).tint(Color.accentMint)
+                Button(actionTitle, action: action).buttonStyle(.borderedProminent).tint(theme.accent).foregroundStyle(theme.onAccent)
             }
         }
         .padding(36)
@@ -179,6 +180,7 @@ struct FeaturePill: View {
 }
 
 struct TrackRow: View {
+    @Environment(\.soundIsleTheme) private var theme
     @Environment(AppStore.self) private var store
     var track: Track
     var index: Int? = nil
@@ -200,15 +202,15 @@ struct TrackRow: View {
             .accessibilityValue(track.requiresVIP ? "需要会员权益" : "标准曲目")
 
             if track.requiresVIP {
-                Text("VIP").font(.system(size: 9, weight: .bold)).foregroundStyle(Color.accentMint)
+                Text("VIP").font(.system(size: 9, weight: .bold)).foregroundStyle(theme.accent)
                     .padding(.horizontal, 5).padding(.vertical, 3)
-                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.accentMint.opacity(0.4)))
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(theme.accent.opacity(0.4)))
                     .accessibilityLabel("需要对应会员权益")
             }
             Text(track.durationLabel).font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 42)
             Button { store.toggleLike(track) } label: {
                 Image(systemName: store.isLiked(track) ? "heart.fill" : "heart")
-                    .foregroundStyle(store.isLiked(track) ? Color.accentMint : Color.secondary)
+                    .foregroundStyle(store.isLiked(track) ? theme.accent : Color.secondary)
                     .frame(width: 42, height: 42)
             }
             .buttonStyle(.plain)
@@ -226,7 +228,7 @@ struct TrackRow: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(isCurrent ? Color.accentMint.opacity(0.10) : .clear, in: RoundedRectangle(cornerRadius: 14))
+        .background(isCurrent ? theme.accent.opacity(0.10) : .clear, in: RoundedRectangle(cornerRadius: 14))
         .contextMenu {
             Button("播放", systemImage: "play") { Task { await store.play(track, context: context) } }
             trackActions
@@ -256,7 +258,7 @@ struct TrackRow: View {
             if let index {
                 Group {
                     if isCurrent && store.player.isPlaying {
-                        Image(systemName: "waveform").foregroundStyle(Color.accentMint)
+                        Image(systemName: "waveform").foregroundStyle(theme.accent)
                     } else {
                         Text(String(format: "%02d", index + 1)).foregroundStyle(.tertiary)
                     }
@@ -267,7 +269,7 @@ struct TrackRow: View {
             AlbumArtwork(url: track.artworkURL, palette: track.palette, cornerRadius: 9)
                 .frame(width: 48, height: 48)
             VStack(alignment: .leading, spacing: 5) {
-                Text(track.title).font(.body.weight(.medium)).foregroundStyle(isCurrent ? Color.accentMint : Color.primary).lineLimit(1)
+                Text(track.title).font(.body.weight(.medium)).foregroundStyle(isCurrent ? theme.accent : Color.primary).lineLimit(1)
                 Text("\(track.artist) · \(track.album)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
