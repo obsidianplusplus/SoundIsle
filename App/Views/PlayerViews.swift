@@ -72,7 +72,7 @@ struct NowPlayingBar: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 if store.player.currentTrack != nil {
-                    AudioQualityMenu(inPlaybackBar: true)
+                    AudioQualityMenu(compact: true)
                         .fixedSize()
                 }
             }
@@ -199,7 +199,7 @@ struct NowPlayingView: View {
                     .frame(width: 290, height: 290)
                     .shadow(color: .black.opacity(0.2), radius: 25, y: 16)
                 trackTitle(track)
-                PlaybackTimeline()
+                PlaybackTimeline(trackID: track.id).id(track.id)
                 HStack(spacing: 28) {
                     Button {
                         store.player.shuffle.toggle()
@@ -261,28 +261,37 @@ struct NowPlayingView: View {
 private struct PlaybackTimeline: View {
     @Environment(AppStore.self) private var store
     @Environment(\.soundIsleTheme) private var theme
+    let trackID: String
     @State private var isScrubbing = false
-    @State private var draftPosition: Double = 0
+    @State private var draftPosition: Double?
+
+    private func commitDraft() {
+        guard let target = draftPosition else { return }
+        draftPosition = nil
+        if store.player.currentTrack?.id == trackID { store.player.seek(to: target) }
+    }
 
     var body: some View {
         VStack(spacing: 3) {
             Slider(
-                value: Binding(get: { min(max(0, isScrubbing ? draftPosition : store.player.position), max(1, store.player.duration)) }, set: { draftPosition = $0 }),
+                value: Binding(get: { min(max(0, draftPosition ?? store.player.position), max(1, store.player.duration)) },
+                               set: { draftPosition = $0 }),
                 in: 0...max(1, store.player.duration),
                 onEditingChanged: { editing in
-                    if editing {
-                        draftPosition = store.player.position
-                    } else {
-                        store.player.seek(to: draftPosition)
-                    }
                     isScrubbing = editing
+                    if !editing { commitDraft() }
                 }
             )
+            // Accessibility and keyboard adjustments can set the value without a drag.
+            .onChange(of: draftPosition) { _, value in
+                if !isScrubbing, value != nil { commitDraft() }
+            }
+            .disabled(store.player.duration <= 0)
             .tint(theme.accent)
             .accessibilityLabel("播放进度")
             .accessibilityIdentifier("player.seek")
             HStack {
-                Text(DurationText.format(isScrubbing ? draftPosition : store.player.position))
+                Text(DurationText.format(draftPosition ?? store.player.position))
                     .accessibilityIdentifier("player.elapsed")
                 Spacer()
                 Text(DurationText.format(store.player.duration))
@@ -314,7 +323,7 @@ private struct VolumeControl: View {
 private struct AudioQualityMenu: View {
     @Environment(AppStore.self) private var store
     @Environment(\.soundIsleTheme) private var theme
-    var inPlaybackBar = false
+    var compact = false
 
     private var displayedTitle: String {
         if store.isLocalPlayback { return "本机音频" }
@@ -349,26 +358,24 @@ private struct AudioQualityMenu: View {
                 }
             }
         } label: {
-            HStack(spacing: 5) {
-                Text(displayedTitle)
-                    .lineLimit(1)
+            HStack(spacing: compact ? 4 : 6) {
                 if store.isChangingAudioQuality {
                     ProgressView().controlSize(.mini)
-                } else {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
+                } else if !compact {
+                    Image(systemName: "waveform.path")
                 }
+                Text(displayedTitle)
+                if compact { Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)) }
             }
-            .font(.system(size: 14, weight: .semibold))
+            .font(compact ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
             .foregroundStyle(theme.onAccent)
-            .padding(.horizontal, 11)
-            .frame(minHeight: 32)
+            .padding(.horizontal, compact ? 9 : 13)
+            .padding(.vertical, compact ? 4 : 7)
             .background(theme.accent, in: Capsule())
-
         }
         .buttonStyle(IsleHoverButtonStyle(shape: Capsule()))
         .accessibilityLabel(store.isLocalPlayback ? "本机体验音频" : "播放音质，\(store.player.qualityLabel)")
-        .accessibilityIdentifier(inPlaybackBar ? "player.quality.compact" : "player.quality")
+        .accessibilityIdentifier(compact ? "player.quality.compact" : "player.quality")
     }
 
 }
@@ -422,7 +429,7 @@ private struct LyricsPanel: View {
                             let end = index + 1 < lines.count ? lines[index + 1].time : store.player.duration
                             LyricRow(line: line, end: end, isActive: line.id == current, palette: palette, motion: lineMotion) {
                                 followsPlayback = true
-                                store.player.seek(to: line.time)
+                                store.player.seek(to: line.seekTime)
                                 center(line.id, using: proxy, animated: !reduceMotion)
                             }
                             .id(line.id)
@@ -533,7 +540,7 @@ private struct LyricRow: View {
             .animation(reduceMotion ? nil : motion, value: isActive)
         }
         .buttonStyle(IsleHoverButtonStyle(shape: shape))
-        .accessibilityLabel("\(line.text)，跳转到 \(DurationText.format(line.time))")
+        .accessibilityLabel("\(line.text)，跳转到 \(DurationText.format(line.seekTime))")
         .accessibilityValue(isActive ? "当前歌词" : "")
         .accessibilityAddTraits(isActive ? .isSelected : [])
         .accessibilityIdentifier("lyrics.line.\(line.id)")

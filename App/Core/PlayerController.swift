@@ -22,6 +22,8 @@ final class PlayerController {
         }
     }
 
+    var wantsPlayback: Bool { playbackRequested && !isInterrupted }
+
     /// The active lyric can sample the media clock between ordinary progress updates.
     var lyricPlaybackPosition: Double {
         guard isPlaying, pendingResumePosition == nil else { return position }
@@ -55,6 +57,7 @@ final class PlayerController {
     @ObservationIgnored private var isResolvingSource = false
     @ObservationIgnored private var isInterrupted = false
     @ObservationIgnored private var pendingResumePosition: Double?
+    @ObservationIgnored private var seekingTo: Double?
     @ObservationIgnored private var remoteTargets: [(MPRemoteCommand, Any)] = []
     @ObservationIgnored private var stalledObserver: NSObjectProtocol?
     @ObservationIgnored private var errorLogObserver: NSObjectProtocol?
@@ -118,7 +121,9 @@ final class PlayerController {
             Task { @MainActor [weak self] in
                 guard let self, let current = self.engine.currentItem, ObjectIdentifier(current) == identifier else { return }
                 self.recordPlaybackEvent("item-ended")
-                if self.repeatMode == .one { self.seek(to: 0); self.engine.play() }
+                guard self.playbackRequested,
+                      self.pendingResumePosition.map({ $0 >= self.duration }) ?? true else { return }
+                if self.repeatMode == .one { self.seek(to: 0) }
                 else { self.advance(automatically: true) }
             }
         }
@@ -140,6 +145,7 @@ final class PlayerController {
                 self.isInterrupted = true; self.sourceWatchdog?.cancel()
                 self.recordPlaybackEvent("audio-session-inactive source=\(source) reason=\(reason)")
                 self.engine.pause()
+                self.onPlaybackChanged?(true)
             }
         }
         resumptionObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.resumptionRecommendationNotification, object: nil, queue: .main) { [weak self] notification in
@@ -152,6 +158,7 @@ final class PlayerController {
                 self.isInterrupted = false
                 do {
                     try AVAudioSession.sharedInstance().setActive(true)
+                    self.onPlaybackChanged?(true)
                     if self.pendingResumePosition != nil { self.isLoading = true; return }
                     self.engine.play()
                 }
@@ -198,7 +205,7 @@ final class PlayerController {
         itemObserver = nil
         currentTrack = track
         actualQuality = nil; qualityLabel = track.demoResource == nil ? "正在获取音源" : "本机音频"
-        pendingResumePosition = nil
+        seekingTo = nil; pendingResumePosition = nil
         if !context.isEmpty { queue = context }
         if !queue.contains(where: { $0.id == track.id }) { queue.append(track) }
         duration = bookmark?.duration ?? track.duration
@@ -227,8 +234,9 @@ final class PlayerController {
     /// pressed while a quality request was in flight remains a pause.
     func replaceStream(_ stream: StreamResponse) throws {
         guard currentTrack != nil else { return }
-        let current = engine.currentTime().seconds
-        let resumeAt = pendingResumePosition ?? (current.isFinite ? max(0, current) : position)
+        let mediaTime = engine.currentItem?.currentTime().seconds
+        let current = mediaTime.flatMap { $0.isFinite ? max(0, $0) : nil } ?? position
+        let resumeAt = pendingResumePosition ?? current
         try configureSources(stream.urls ?? [stream.url], resumeAt: resumeAt)
         actualQuality = stream.resolvedQuality
         qualityLabel = stream.quality
@@ -250,7 +258,10 @@ final class PlayerController {
         sourceGeneration = UUID(); sourceWatchdog?.cancel()
         let generation = sourceGeneration
         errorMessage = nil; isLoading = playbackRequested
-        let item = AVPlayerItem(url: url)
+        // VBR audio can otherwise estimate timestamps from byte positions.
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        let item = AVPlayerItem(asset: asset)
+        seekingTo = nil
         itemObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             let failed = item.status == .failed
             let identifier = ObjectIdentifier(item)
@@ -258,6 +269,7 @@ final class PlayerController {
                 guard let self, generation == self.sourceGeneration,
                       let current = self.engine.currentItem, ObjectIdentifier(current) == identifier else { return }
                 if failed { self.advanceSource(failedItem: identifier) }
+                else { self.performPendingSeek(generation: generation, item: current) }
             }
         }
         // A running AVPlayer keeps its rate when replacing the item. Pause
@@ -274,19 +286,50 @@ final class PlayerController {
         updateNowPlaying()
     }
     private func seekBeforePlayback(to target: Double, generation: UUID, item: AVPlayerItem) {
-        pendingResumePosition = target; position = target
+        pendingResumePosition = target
+        position = target
+        // Keep old audio silent while resolving a tap or a new point on the slider.
+        engine.pause()
+        isPlaying = false
+        isLoading = wantsPlayback
+        if wantsPlayback { startSourceWatchdog(generation: generation, item: ObjectIdentifier(item)) }
+        performPendingSeek(generation: generation, item: item)
+    }
+
+    private func performPendingSeek(generation: UUID, item: AVPlayerItem) {
+        guard seekingTo == nil, let requested = pendingResumePosition, item.status == .readyToPlay else { return }
+        let mediaDuration = item.duration.seconds
+        let target = mediaDuration.isFinite && mediaDuration > 0 ? min(mediaDuration, requested) : requested
+        // Issue one native seek at a time. New user input updates the desired position.
+        // A superseded completion will chase the latest target before playback can resume.
+        seekingTo = target
+        pendingResumePosition = target
         let identifier = ObjectIdentifier(item)
-        if playbackRequested, !isInterrupted { startSourceWatchdog(generation: generation, item: identifier) }
-        engine.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+        let stamp = CMTime(seconds: target, preferredTimescale: 1_000_000)
+        item.seek(to: stamp, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
             Task { @MainActor [weak self] in
-                guard finished, let self, generation == self.sourceGeneration,
-                      self.pendingResumePosition == target, let current = self.engine.currentItem,
-                      ObjectIdentifier(current) == identifier else { return }
+                guard let self, self.sourceGeneration == generation, self.seekingTo == target,
+                      let current = self.engine.currentItem, ObjectIdentifier(current) == identifier else { return }
+                self.seekingTo = nil
+                guard self.pendingResumePosition == target else {
+                    self.performPendingSeek(generation: generation, item: current)
+                    return
+                }
+                guard finished else {
+                    self.advanceSource(failedItem: identifier)
+                    return
+                }
+                let actual = current.currentTime().seconds
                 self.pendingResumePosition = nil
+                if actual.isFinite { self.position = max(0, actual) }
+                self.isLoading = self.wantsPlayback
                 self.playInstalledSource(generation: generation, item: current)
+                self.updateNowPlaying()
+                self.onPlaybackChanged?(true)
             }
         }
     }
+
     private func playInstalledSource(generation: UUID, item: AVPlayerItem) {
         guard playbackRequested, !isInterrupted else { return }
         engine.play()
@@ -316,6 +359,8 @@ final class PlayerController {
         recordPlaybackEvent("playback-failed")
         sourceWatchdog?.cancel(); isResolvingSource = false
         errorMessage = message; isLoading = false; isPlaying = false; playbackRequested = false; engine.pause()
+        updateNowPlaying()
+        onPlaybackChanged?(true)
     }
     func togglePlayback() {
         guard currentTrack != nil else { return }
@@ -329,6 +374,9 @@ final class PlayerController {
     func pausePlayback() {
         playbackRequested = false; shouldResume = false; sourceWatchdog?.cancel()
         engine.pause(); isPlaying = false; isLoading = false
+        if pendingResumePosition == nil, let now = engine.currentItem?.currentTime().seconds, now.isFinite {
+            position = max(0, now)
+        }
         updateNowPlaying()
         onPlaybackChanged?(true)
     }
@@ -339,6 +387,7 @@ final class PlayerController {
             seek(to: 0)
         }
         playbackRequested = true; shouldResume = false; isInterrupted = false
+        onPlaybackChanged?(true)
         if isResolvingSource { isLoading = true; return nil }
         if errorMessage != nil || engine.currentItem == nil || engine.currentItem?.status == .failed {
             isResolvingSource = true; isLoading = true
@@ -370,15 +419,15 @@ final class PlayerController {
         return nil
     }
     func seek(to seconds: Double) {
-        guard seconds.isFinite else { return }
-        let target = min(max(0, seconds), max(0, duration))
-        position = target
-        if let item = engine.currentItem {
-            if pendingResumePosition != nil {
-                seekBeforePlayback(to: target, generation: sourceGeneration, item: item)
-            } else {
-                engine.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
-            }
+        guard seconds.isFinite, currentTrack != nil else { return }
+        let mediaDuration = engine.currentItem?.duration.seconds
+        let limit = mediaDuration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? duration
+        let target = limit > 0 ? min(max(0, seconds), limit) : max(0, seconds)
+        if let item = engine.currentItem, !isResolvingSource {
+            seekBeforePlayback(to: target, generation: sourceGeneration, item: item)
+        } else {
+            // A restored or still loading track has no media clock yet.
+            position = target
         }
         updateNowPlaying()
         onPlaybackChanged?(true)
@@ -399,7 +448,7 @@ final class PlayerController {
         sourceWatchdog?.cancel(); sourceGeneration = UUID(); sourceURLs = []; isResolvingSource = false
         playbackRequested = false; shouldResume = false; isInterrupted = false
         engine.pause(); engine.replaceCurrentItem(with: nil); currentTrack = nil
-        actualQuality = nil; qualityLabel = "音质"; pendingResumePosition = nil
+        actualQuality = nil; qualityLabel = "音质"; seekingTo = nil; pendingResumePosition = nil
         queue = []; lyrics = []; position = 0; duration = 0; isPlaying = false; isLoading = false
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         onPlaybackChanged?(true)

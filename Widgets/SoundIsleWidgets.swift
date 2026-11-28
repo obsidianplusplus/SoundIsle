@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WidgetKit
 
 @main
@@ -9,6 +10,11 @@ struct SoundIsleWidgets: WidgetBundle {
         CassetteWidget()
         PracticeWidget()
         LyricWidget()
+        LyricSpotlightWidget()
+        LyricPageWidget()
+        CoverWidget()
+        SongPosterWidget()
+        SongTitleWidget()
     }
 }
 
@@ -16,6 +22,7 @@ struct PlaybackEntry: TimelineEntry {
     var date: Date
     var track: WidgetPlaybackSnapshot?
     var lyricColors: WidgetLyricColors? = nil
+    var artwork: UIImage? = nil
 
     static var sample: Self {
         let now = Date.now
@@ -29,19 +36,24 @@ struct PlaybackEntry: TimelineEntry {
 
 struct PlaybackProvider: TimelineProvider {
     var includesLyrics = false
+    var includesArtwork = false
 
     func placeholder(in context: Context) -> PlaybackEntry { .sample }
 
     func getSnapshot(in context: Context, completion: @escaping (PlaybackEntry) -> Void) {
-        completion(context.isPreview ? .sample : PlaybackEntry(date: .now, track: .read(), lyricColors: includesLyrics ? .read() : nil))
+        completion(context.isPreview ? .sample : currentEntry())
+    }
+
+    private func currentEntry() -> PlaybackEntry {
+        let track = WidgetPlaybackSnapshot.read()
+        return PlaybackEntry(date: .now, track: track, lyricColors: includesLyrics ? .read() : nil,
+                             artwork: includesArtwork ? WidgetArtworkFiles.image(for: track?.artworkKey) : nil)
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<PlaybackEntry>) -> Void) {
-        let now = Date.now
-        let track = WidgetPlaybackSnapshot.read()
-        let colors = includesLyrics ? WidgetLyricColors.read() : nil
-        let entry = PlaybackEntry(date: now, track: track, lyricColors: colors)
-        guard let track, let interval = track.playbackInterval(at: now) else {
+        let entry = currentEntry()
+        let now = entry.date
+        guard !includesArtwork, let track = entry.track, let interval = track.playbackInterval(at: now) else {
             completion(Timeline(entries: [entry], policy: .never))
             return
         }
@@ -55,12 +67,16 @@ struct PlaybackProvider: TimelineProvider {
                     policy = .after(boundary)
                     break
                 }
-                entries.append(PlaybackEntry(date: boundary, track: track, lyricColors: colors))
+                var next = entry
+                next.date = boundary
+                entries.append(next)
             }
         }
         // The last entry freezes the clock and switches the button back to play even
         // if the app stops here and WidgetKit delays the next provider request.
-        entries.append(PlaybackEntry(date: interval.upperBound, track: track, lyricColors: colors))
+        var last = entry
+        last.date = interval.upperBound
+        entries.append(last)
         completion(Timeline(entries: entries, policy: policy))
     }
 }
@@ -72,7 +88,7 @@ private struct RecordWidget: Widget {
         }
         .configurationDisplayName("黑胶唱片")
         .description("让最近播放的歌以一张黑胶唱片的样子留在空间里。")
-        .supportedFamilies([.systemSmall, .systemMedium])
+        .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
         .supportedMountingStyles([.elevated, .recessed])
         .widgetTexture(.paper)
     }
@@ -85,7 +101,7 @@ private struct ListeningPositionWidget: Widget {
         }
         .configurationDisplayName("播放进度")
         .description("查看曲名、歌手和已经听到的位置，轻点打开声屿。")
-        .supportedFamilies([.systemSmall, .systemMedium])
+        .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
         .supportedMountingStyles([.elevated, .recessed])
     }
 }
@@ -121,16 +137,13 @@ private struct RecordFace: View {
 
     @ViewBuilder private var disc: some View {
         if let track = entry.track {
-            let action: WidgetTransportAction = track.playbackInterval(at: entry.date) == nil ? .play : .pause
-            Button(intent: WidgetTransportIntent(action)) {
-                discArtwork.overlay {
-                    Image(systemName: action == .play ? "play.fill" : "pause.fill")
-                        .foregroundStyle(.black).font(.caption.bold())
-                }
-                .contentShape(.interaction, Circle())
-                .contentShape(.hoverEffect, Circle())
+            let action: WidgetTransportAction = track.showsPause(at: entry.date) ? .pause : .play
+            Toggle(isOn: action == .pause, intent: WidgetTransportIntent(action)) {
+                discArtwork
             }
-            .buttonStyle(.plain)
+            .toggleStyle(WidgetPlaybackToggleStyle())
+            .foregroundStyle(.black)
+            .font(.caption.bold())
             .accessibilityLabel(action == .play ? "播放" : "暂停")
             .accessibilityIdentifier("widget.transport.\(action.rawValue)")
         } else {
@@ -154,8 +167,8 @@ private struct RecordFace: View {
     private var details: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(entry.track?.title ?? "还没有播放记录")
-                .font((family == .systemMedium ? Font.title2 : .headline).weight(.semibold))
-                .lineLimit(family == .systemMedium ? 2 : 1)
+                .font((family != .systemSmall ? Font.title2 : .headline).weight(.semibold))
+                .lineLimit(family != .systemSmall ? 2 : 1)
             Text(entry.track?.artist ?? "打开声屿，选一首歌")
                 .font(.caption).lineLimit(1)
         }
@@ -174,20 +187,21 @@ private struct ListeningPositionFace: View {
                 Image(systemName: "waveform").widgetAccentable()
                 Spacer()
                 if let track = entry.track {
-                    WidgetControl(action: track.playbackInterval(at: entry.date) == nil ? .play : .pause)
-                    if family == .systemMedium { WidgetControl(action: .next) }
+                    if family.hasPosterSpace { WidgetControl(action: .previous) }
+                    WidgetControl(action: track.showsPause(at: entry.date) ? .pause : .play)
+                    if family != .systemSmall { WidgetControl(action: .next) }
                 }
             }
             Spacer(minLength: 3)
             Text(entry.track?.title ?? "还没有播放记录")
-                .font((family == .systemMedium ? Font.title2 : .headline).weight(.bold)).lineLimit(1)
+                .font((family.hasPosterSpace ? Font.largeTitle : (family == .systemMedium ? .title2 : .headline)).weight(.bold)).lineLimit(1)
                 .privacySensitive(entry.track != nil)
             Text(entry.track?.artist ?? "打开声屿，选一首歌")
                 .font(.caption).lineLimit(1).privacySensitive(entry.track != nil)
             if let track = entry.track, track.duration > 0 {
                 Spacer(minLength: 2)
                 clock(track)
-                    .font(.caption2.monospacedDigit()).privacySensitive()
+                    .font((family.hasPosterSpace ? Font.headline : .caption2).monospacedDigit()).privacySensitive()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)

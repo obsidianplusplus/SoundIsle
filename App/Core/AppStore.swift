@@ -90,7 +90,8 @@ final class AppStore {
     private(set) var preferredAudioQuality: AudioQuality = AudioQuality(rawValue: UserDefaults.standard.string(forKey: "playback.audioQuality") ?? "") ?? .standard
     private var trackAudioQuality: AudioQuality = .standard
     private(set) var availableAudioQualities: [AudioQuality] = []
-    private(set) var isChangingAudioQuality = false
+    private var pendingAudioQuality: AudioQuality?
+    var isChangingAudioQuality: Bool { pendingAudioQuality != nil }
     private(set) var isResolvingPlayback = false
     private var restoredQualityLookup: Task<Void, Never>?
     var isLookingUpQualities: Bool { isResolvingPlayback || restoredQualityLookup != nil }
@@ -132,24 +133,9 @@ final class AppStore {
         self.bookmarks = bookmarks
         api = QQMusicClient(credentialData: vault.read())
         configureDemo()
-        player.onSelect = { [weak self] track in
-            guard let self else { return nil }
-            let request = playbackRequest
-            let revision = sessionRevision
-            return Task { @MainActor [weak self] in
-                guard let self, request == self.playbackRequest, revision == self.sessionRevision else { return }
-                await self.play(track)
-            }
-        }
+        player.onSelect = { [weak self] track in self?.selectTrack(track, context: []) }
         player.onPlaybackChanged = { [weak self] immediate in self?.savePlayback(immediately: immediate) }
-        player.onReload = { [weak self] track in
-            guard let self else { return nil }
-            let request = self.playbackRequest
-            return Task { @MainActor [weak self] in
-                guard let self, request == self.playbackRequest, self.player.currentTrack?.id == track.id else { return }
-                await self.resolvePlayback(track)
-            }
-        }
+        player.onReload = { [weak self] track in self?.resolveSelectedTrack(track) }
         let owner = api.credential.map { PlaybackBookmarkFiles.account($0.musicID) } ?? PlaybackBookmarkFiles.guest
         if !ProcessInfo.processInfo.arguments.contains("--ui-testing-demo") { restorePlayback(owner: owner) }
     }
@@ -247,7 +233,7 @@ final class AppStore {
         audioQualityRequest = UUID(); availableAudioQualities = []
         spatialInspection?.cancel()
         restoredQualityLookup?.cancel(); restoredQualityLookup = nil
-        isChangingAudioQuality = false; isResolvingPlayback = false; isLoadingLyrics = false
+        pendingAudioQuality = nil; isResolvingPlayback = false; isLoadingLyrics = false
         homeRequest = UUID(); pendingLikes.removeAll()
         isLoading = false
     }
@@ -613,13 +599,27 @@ final class AppStore {
         toastMessage = liked ? "已加入我喜欢" : "已取消喜欢"
     }
     func play(_ track: Track, context: [Track] = []) async {
+        await selectTrack(track, context: context)?.value
+    }
+
+    private func selectTrack(_ track: Track, context: [Track]) -> Task<Void, Never>? {
         let owner = track.demoResource == nil ? api.credential.map { PlaybackBookmarkFiles.account($0.musicID) } : PlaybackBookmarkFiles.guest
-        guard let owner else { handle(MusicError.unauthorized); return }
+        guard let owner else { handle(MusicError.unauthorized); return nil }
         if playbackOwner != owner { detachPlayback() }
         playbackOwner = owner
         trackAudioQuality = preferredAudioQuality
+        playbackRequest = UUID()
+        isResolvingPlayback = true
         player.prepare(track, context: context)
-        await resolvePlayback(track)
+        return resolveSelectedTrack(track)
+    }
+
+    private func resolveSelectedTrack(_ track: Track) -> Task<Void, Never> {
+        let selection = playbackRequest
+        return Task { @MainActor [weak self] in
+            guard let self, selection == playbackRequest, player.currentTrack?.id == track.id else { return }
+            await resolvePlayback(track)
+        }
     }
 
     private func resolvePlayback(_ track: Track) async {
@@ -628,7 +628,7 @@ final class AppStore {
         audioQualityRequest = UUID(); availableAudioQualities = []
         spatialInspection?.cancel()
         restoredQualityLookup?.cancel(); restoredQualityLookup = nil
-        isChangingAudioQuality = false; isResolvingPlayback = true
+        pendingAudioQuality = nil; isResolvingPlayback = true
         lyricRequest?.cancel(); lyricRequest = nil
         isLoadingLyrics = !local
         defer { if playbackRequest == requestID { isResolvingPlayback = false } }
@@ -737,6 +737,15 @@ final class AppStore {
 
     func changeAudioQuality(to quality: AudioQuality) async {
         guard !isLocalPlayback, let track = player.currentTrack, availableAudioQualities.contains(quality) else { return }
+        if quality == selectedAudioQuality {
+            if pendingAudioQuality != nil {
+                audioQualityRequest = UUID()
+                pendingAudioQuality = nil
+            }
+            trackAudioQuality = quality
+            return
+        }
+        guard quality != pendingAudioQuality else { return }
         if isResolvingPlayback {
             trackAudioQuality = quality
             return
@@ -752,13 +761,13 @@ final class AppStore {
         let playbackID = playbackRequest
         let revision = sessionRevision
         let client = api
-        isChangingAudioQuality = true
-        defer { if audioQualityRequest == requestID { isChangingAudioQuality = false } }
+        pendingAudioQuality = quality
+        defer { if audioQualityRequest == requestID { pendingAudioQuality = nil } }
         do {
             let stream = try await client.stream(track: track, quality: quality)
             guard audioQualityRequest == requestID, playbackRequest == playbackID,
                   revision == sessionRevision, api === client, player.currentTrack?.id == track.id else { return }
-            try player.replaceStream(stream)
+            if stream.resolvedQuality != player.actualQuality { try player.replaceStream(stream) }
             trackAudioQuality = quality
             showQualities(for: stream, client: client)
             if let notice = stream.qualityNotice { toastMessage = notice }
@@ -830,9 +839,9 @@ final class AppStore {
             playbackOwner = nil
             return
         }
-        widgetPublisher.update(title: track.title, artist: track.artist, position: player.position,
-                               duration: player.duration, isPlaying: player.isPlaying,
-                               lyrics: player.lyrics, lyricsRevision: player.lyricsRevision)
+        widgetPublisher.update(track: track, position: player.lyricPlaybackPosition, duration: player.duration,
+                               isPlaying: player.isPlaying, wantsPlayback: player.wantsPlayback,
+                               lyrics: player.lyrics, lyricsRevision: player.lyricsRevision, clockChanged: immediately)
         let now = ContinuousClock.now
         if !immediately, let lastBookmarkWrite, now - lastBookmarkWrite < .seconds(5) { return }
         let mark = PlaybackBookmark(owner: owner, track: track, queue: player.queue, position: player.position, duration: player.duration)

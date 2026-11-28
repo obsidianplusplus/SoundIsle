@@ -82,14 +82,20 @@ extension WidgetTransport {
             let player = store.player
             guard player.currentTrack != nil else { throw MusicError.message("请先在声屿中选择一首歌。") }
             switch action {
-            case .play: await player.resumePlayback()?.value
-            case .pause: player.pausePlayback()
+            case .play:
+                if !player.wantsPlayback { await player.resumePlayback()?.value }
+            case .pause:
+                // An interrupting session may have stopped the clock while the
+                // player still intends to resume. An explicit pause cancels that.
+                player.pausePlayback()
             case .previous: await player.previous()?.value
             case .next: await player.next()?.value
-            case .rewind: player.seek(to: player.position - 15)
-            case .forward: player.seek(to: player.position + 15)
+            case .rewind: player.seek(to: player.lyricPlaybackPosition - 15)
+            case .forward: player.seek(to: player.lyricPlaybackPosition + 15)
             }
-            store.savePlayback()
+            // Player callbacks already saved the bookmark. Publish the final clock
+            // without synchronously encoding the entire queue a second time.
+            store.savePlayback(immediately: false)
             if action == .play || action == .next || action == .previous, let message = player.errorMessage {
                 throw MusicError.message(message)
             }

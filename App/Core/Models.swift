@@ -61,6 +61,11 @@ struct LyricLine: Codable, Identifiable, Sendable {
     var cues: [LyricCue]? = nil
     var id: Double { time }
 
+    /// QRC can place a line on screen before the singer starts its first word.
+    var seekTime: Double {
+        cues?.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.start ?? time
+    }
+
     /// Source lyrics are sorted by start time. Return the last line which has begun.
     static func activeIndex(in lines: [LyricLine], at position: Double) -> Int? {
         var lower = 0

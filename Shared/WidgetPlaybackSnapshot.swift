@@ -13,12 +13,26 @@ nonisolated struct WidgetPlaybackSnapshot: Codable, Sendable {
     let duration: Double
     let isPlaying: Bool
     let updatedAt: Date
-    // Older snapshots contain no lyrics.
     var lyrics: [WidgetLyricLine]?
 
-    private var continuesOnThisBoot: Bool {
+    // Optional so widgets can still display a snapshot saved by an earlier release.
+    var album: String? = nil
+    var artworkKey: String? = nil
+    var wantsPlayback: Bool? = nil
+
+    private var isFromThisBoot: Bool {
         let currentBoot = Date.now.addingTimeInterval(-ProcessInfo.processInfo.systemUptime)
-        return isPlaying && updatedAt >= currentBoot
+        return updatedAt >= currentBoot
+    }
+
+    private var continuesOnThisBoot: Bool {
+        isPlaying && wantsPlayback != false && isFromThisBoot
+    }
+
+    func showsPause(at date: Date) -> Bool {
+        guard (wantsPlayback ?? isPlaying), isFromThisBoot else { return false }
+        guard isPlaying, duration > 0 else { return true }
+        return date < updatedAt.addingTimeInterval(-position).addingTimeInterval(duration)
     }
 
     func elapsed(at date: Date) -> Double {
@@ -28,7 +42,9 @@ nonisolated struct WidgetPlaybackSnapshot: Codable, Sendable {
 
     func lyricIndex(at date: Date) -> Int? {
         guard let lyrics else { return nil }
-        let position = elapsed(at: date)
+        // Converting a lyric boundary to a Date and back can round a few
+        // nanoseconds down, which would otherwise leave the previous line visible.
+        let position = elapsed(at: date) + 0.000_001
         var low = 0, high = lyrics.count
         while low < high {
             let mid = low + (high - low) / 2
@@ -65,8 +81,11 @@ nonisolated struct WidgetPlaybackSnapshot: Codable, Sendable {
         } catch { return false }
     }
 
-    static func clear() {
-        guard let fileURL else { return }
-        try? FileManager.default.removeItem(at: fileURL)
+    @discardableResult static func clear() -> Bool {
+        guard let fileURL else { return false }
+        do {
+            try FileManager.default.removeItem(at: fileURL)
+            return true
+        } catch { return false }
     }
 }

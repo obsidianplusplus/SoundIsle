@@ -196,15 +196,14 @@ final class QQMusicClient {
         let qualities = AudioQuality.allCases
         let names = qualities.map { $0.filename(songMID: track.id, mediaMID: media) }
         let guid = Self.guid()
+        async let mediaHosts = playbackHosts(guid: guid)
         // Same upstream batch request as song.get_song_urls: authorization is
         // evaluated independently for each ordinary (non-encrypted) file.
         let result = try await cgi(module: "music.vkey.GetVkey", method: "UrlGetVkey",
             param: ["uin": credential?.musicID ?? "0", "filename": names, "guid": guid,
                     "songmid": Array(repeating: track.id, count: qualities.count),
                     "songtype": Array(repeating: song.int("type"), count: qualities.count), "ctx": 0])
-        let dispatch = try await cgi(module: "music.audioCdnDispatch.cdnDispatch", method: "GetCdnDispatch",
-            param: ["guid": guid, "uid": "0", "use_new_domain": 1, "use_ipv6": 1])
-        let hosts = dispatch["sip"] as? [String] ?? []
+        let hosts = try await mediaHosts
         var sources: [AudioQuality: [URL]] = [:]
         for item in result.array("midurlinfo") {
             guard item.int("result", default: -1) == 0, !item.string("purl").isEmpty else { continue }
@@ -236,6 +235,12 @@ final class QQMusicClient {
         return StreamResponse(url: preferred, quality: resolved.streamLabel, urls: candidates,
             requestedQuality: quality, resolvedQuality: resolved,
             availableQualities: qualities.filter { sources[$0] != nil }, sourcesToInspect: pending)
+    }
+
+    private func playbackHosts(guid: String) async throws -> [String] {
+        let dispatch = try await cgi(module: "music.audioCdnDispatch.cdnDispatch", method: "GetCdnDispatch",
+            param: ["guid": guid, "uid": "0", "use_new_domain": 1, "use_ipv6": 1])
+        return dispatch["sip"] as? [String] ?? []
     }
 
     /// Only the selected mix is inspected before playback. Additional authorized

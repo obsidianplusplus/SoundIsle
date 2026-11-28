@@ -1,7 +1,7 @@
 import SwiftUI
 import WidgetKit
 
-private let families: [WidgetFamily] = [.systemSmall, .systemMedium]
+private let families: [WidgetFamily] = [.systemSmall, .systemMedium, .systemLarge]
 
 struct CassetteWidget: Widget {
     var body: some WidgetConfiguration {
@@ -21,15 +21,15 @@ private struct CassetteFace: View {
     @Environment(\.widgetRenderingMode) private var mode
 
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: family.hasPosterSpace ? 16 : 6) {
             HStack(spacing: 9) {
                 ForEach(0..<2) { i in
                     if i == 1 { Spacer(minLength: 4) }
                     ZStack {
                         Circle().strokeBorder(lineWidth: 2)
-                        Image(systemName: "gearshape.fill").font(.system(size: 13))
+                        Image(systemName: "gearshape.fill").font(.system(size: family.hasPosterSpace ? 29 : 13))
                     }
-                    .frame(width: 26, height: 26)
+                    .frame(width: family.hasPosterSpace ? 58 : 26, height: family.hasPosterSpace ? 58 : 26)
                 }
             }
             .padding(.horizontal, family == .systemMedium ? 30 : 12)
@@ -41,16 +41,16 @@ private struct CassetteFace: View {
 
             VStack(spacing: 2) {
                 Text(entry.track?.title ?? "还没有播放记录")
-                    .font(.headline.weight(.semibold)).lineLimit(1)
-                if family == .systemMedium || entry.track == nil {
+                    .font((family.hasPosterSpace ? Font.title : .headline).weight(.semibold)).lineLimit(family.hasPosterSpace ? 2 : 1)
+                if family != .systemSmall || entry.track == nil {
                     Text(entry.track?.artist ?? "打开声屿，选一首歌").font(.caption).lineLimit(1)
                 }
             }
             .privacySensitive(entry.track != nil)
             if let track = entry.track {
-                HStack(spacing: family == .systemMedium ? 18 : 5) {
+                HStack(spacing: family != .systemSmall ? 18 : 5) {
                     WidgetControl(action: .previous)
-                    WidgetControl(action: track.playbackInterval(at: entry.date) == nil ? .play : .pause, prominent: true)
+                    WidgetControl(action: track.showsPause(at: entry.date) ? .pause : .play, prominent: true)
                     WidgetControl(action: .next)
                 }
             }
@@ -94,11 +94,11 @@ private struct PracticeFace: View {
                         Text(Duration.seconds(track.elapsed(at: entry.date).rounded(.down)).formatted(.time(pattern: .minuteSecond)))
                     }
                 }
-                .font(.system(size: family == .systemMedium ? 44 : 33, weight: .medium, design: .rounded))
+                .font(.system(size: family.hasPosterSpace ? 72 : (family == .systemMedium ? 44 : 33), weight: .medium, design: .rounded))
                 .monospacedDigit().privacySensitive()
-                HStack(spacing: family == .systemMedium ? 15 : 5) {
+                HStack(spacing: family != .systemSmall ? 15 : 5) {
                     WidgetControl(action: .rewind)
-                    WidgetControl(action: track.playbackInterval(at: entry.date) == nil ? .play : .pause, prominent: true)
+                    WidgetControl(action: track.showsPause(at: entry.date) ? .pause : .play, prominent: true)
                     WidgetControl(action: .forward)
                 }
             } else {
@@ -132,12 +132,6 @@ private struct LyricFace: View {
     @Environment(\.widgetFamily) private var family
     @Environment(\.widgetRenderingMode) private var mode
 
-    private func color(_ rgb: Int?, fallback: Color) -> Color {
-        guard mode == .fullColor, let rgb else { return fallback }
-        return Color(.sRGB, red: Double((rgb >> 16) & 255) / 255, green: Double((rgb >> 8) & 255) / 255,
-                     blue: Double(rgb & 255) / 255)
-    }
-
     var body: some View {
         let lines = entry.track?.lyrics ?? []
         let index = entry.track?.lyricIndex(at: entry.date)
@@ -147,24 +141,29 @@ private struct LyricFace: View {
                     .privacySensitive(entry.track != nil)
                 Spacer(minLength: 4)
                 if let track = entry.track {
-                    WidgetControl(action: track.playbackInterval(at: entry.date) == nil ? .play : .pause)
+                    WidgetControl(action: track.showsPause(at: entry.date) ? .pause : .play)
                 }
             }
             .frame(height: 36)
             if let index {
+                if family.hasPosterSpace, index > 0 {
+                    Text(verbatim: lines[index - 1].text)
+                        .font(.body).lineLimit(2)
+                        .foregroundStyle(entry.lyricColor(active: false, mode: mode)).privacySensitive()
+                }
                 Text(verbatim: lines[index].text)
-                    .font((family == .systemMedium ? Font.title3 : .headline).weight(.semibold))
+                    .font((family.hasPosterSpace ? Font.title : (family == .systemMedium ? .title3 : .headline)).weight(.semibold))
                     .lineLimit(3).minimumScaleFactor(0.8)
-                    .foregroundStyle(color(entry.lyricColors?.playing, fallback: .primary)).privacySensitive()
-                if family == .systemMedium, lines.indices.contains(index + 1) {
+                    .foregroundStyle(entry.lyricColor(active: true, mode: mode)).privacySensitive()
+                if family != .systemSmall, lines.indices.contains(index + 1) {
                     Text(verbatim: lines[index + 1].text)
                         .font(.subheadline).lineLimit(1)
-                        .foregroundStyle(color(entry.lyricColors?.inactive, fallback: .secondary)).privacySensitive()
+                        .foregroundStyle(entry.lyricColor(active: false, mode: mode)).privacySensitive()
                 }
             } else if let first = lines.first {
                 Text("前奏").font(.caption)
                 Text(verbatim: first.text).font(.headline).lineLimit(2)
-                    .foregroundStyle(color(entry.lyricColors?.inactive, fallback: .secondary)).privacySensitive()
+                    .foregroundStyle(entry.lyricColor(active: false, mode: mode)).privacySensitive()
             } else {
                 Text(entry.track == nil ? "打开声屿，选一首歌" : "当前没有同步歌词")
                     .font(.subheadline)

@@ -24,6 +24,24 @@ struct QQRequestSignerTests {
         #expect(QQRequestSigner.gtk(vector.0) == vector.1)
     }
 
+    @Test func qrcTapUsesFirstSungWordAndFileOffset() throws {
+        let source = "[offset: +350]\n[5000,4000] (5050,200)你(5800,300)好(6150,500)"
+        let line = try #require(QQRequestSigner.parseLyrics(source).first)
+        #expect(line.time == 4.65)
+        #expect(line.seekTime == 5.45)
+        #expect(line.cues?.last?.start == 5.8)
+    }
+
+    @Test func lrcOffsetAppliesOnceForBothParserEntryPoints() throws {
+        for (source, expected) in [("[offset:-850]\n[00:03.65]A", 4.5),
+                                   ("[00:03.65]A\n[OFFSET:650]", 3.0),
+                                   ("[offset:1600]\n[00:01]A", 0.0)] {
+            let lrc = try #require(QQRequestSigner.parseLRC(source).first)
+            let mixed = try #require(QQRequestSigner.parseLyrics(source).first)
+            #expect(lrc.time == expected && mixed.seekTime == expected)
+        }
+    }
+
     @Test func parsesRepeatedTimestampsAndSortsLyrics() {
         let source = "[ar:艺术家]\n[00:18.50]第二行\n[00:02.25][00:08.75]第一行\n[00:30.00]\n未计时文本"
         let lines = QQRequestSigner.parseLRC(source)

@@ -65,12 +65,14 @@ enum QQRequestSigner {
 
         // XML readers normalize physical newlines inside attributes to spaces. The timing
         // headers delimit the rows in both XML-wrapped and standalone QRC.
+        let sourceTiming = offsetMetadata(in: body)
+        body = sourceTiming.text
         let headers = body.matches(of: #/\[(\d{1,10}),(\d{1,10})\]/#)
-        guard !headers.isEmpty else { return parseLRC(body) }
+        guard !headers.isEmpty else { return parseLRC(body, offsetMilliseconds: sourceTiming.milliseconds) }
         var values: [Double: LyricLine] = [:]
         for (index, header) in headers.enumerated() {
             guard let milliseconds = Double(header.output.1) else { continue }
-            let start = milliseconds / 1000
+            let start = max(0, milliseconds - sourceTiming.milliseconds) / 1000
             let end = index + 1 < headers.count ? headers[index + 1].range.lowerBound : body.endIndex
             let row = body[header.range.upperBound..<end].trimmingCharacters(in: .newlines)
             let tokens = row.matches(of: #/\((\d{1,10}),(\d{1,10})\)/#)
@@ -83,7 +85,10 @@ enum QQRequestSigner {
                 guard !fragment.isEmpty,
                       let cueStart = Double(token.output.1), let duration = Double(token.output.2) else { continue }
                 text += fragment
-                cues.append(LyricCue(text: fragment, start: cueStart / 1000, duration: duration / 1000))
+                let onset = cueStart - sourceTiming.milliseconds
+                let clippedOnset = max(0, onset)
+                let clippedDuration = max(0, onset + duration - clippedOnset)
+                cues.append(LyricCue(text: fragment, start: clippedOnset / 1000, duration: clippedDuration / 1000))
             }
             let tail = String(row[previousEnd...]).trimmingCharacters(in: .whitespacesAndNewlines)
             text += tail
@@ -117,7 +122,21 @@ enum QQRequestSigner {
         }
     }
 
+    private static func offsetMetadata(in content: String) -> (text: String, milliseconds: Double) {
+        let pattern = #/\[(?i:offset)\s*:\s*([+-]?\d{1,10})\s*\]/#
+        guard let tag = content.firstMatch(of: pattern), let milliseconds = Double(tag.output.1) else {
+            return (content, 0)
+        }
+        // LRC's positive offset advances the lyrics relative to the recording.
+        return (content.replacing(pattern, with: ""), milliseconds)
+    }
+
     static func parseLRC(_ content: String) -> [LyricLine] {
+        let timing = offsetMetadata(in: content)
+        return parseLRC(timing.text, offsetMilliseconds: timing.milliseconds)
+    }
+
+    private static func parseLRC(_ content: String, offsetMilliseconds: Double) -> [LyricLine] {
         guard let regex = try? NSRegularExpression(pattern: #"\[(\d{1,3}):(\d{2}(?:\.\d+)?)\]"#) else { return [] }
         var values: [Double: String] = [:]
         for raw in content.components(separatedBy: .newlines) {
@@ -132,7 +151,7 @@ enum QQRequestSigner {
                       let minutes = Double(raw[minutesRange]), let seconds = Double(raw[secondsRange]),
                       seconds < 60 else { continue }
                 let stamp = (minutes * 60 + seconds) * 1000
-                values[stamp.rounded() / 1000] = text
+                values[max(0, stamp.rounded() - offsetMilliseconds) / 1000] = text
             }
         }
         return values.sorted { $0.key < $1.key }.map { LyricLine(time: $0.key, text: $0.value) }

@@ -38,6 +38,8 @@ struct ProbeCredential { var musicID: String }
     fileprivate static var smsHook: (() async throws -> SMSChallenge)?
     fileprivate static var playlistsHook: ((Int) async throws -> PlaylistsResponse)?
     fileprivate static var homeHook: (() async throws -> HomeResponse)?
+    fileprivate static var streamHook: ((AudioQuality) async throws -> StreamResponse)?
+    fileprivate static var streamRequests = 0
     private(set) var credential: ProbeCredential?
 
     init(credentialData: Data? = nil) {
@@ -90,14 +92,17 @@ struct ProbeCredential { var musicID: String }
     func setLike(track: Track, liked: Bool) async throws {}
     func playableSpatialSource(for quality: AudioQuality, urls: [URL]) async -> URL? { nil }
     func stream(track: Track, quality: AudioQuality = .standard) async throws -> StreamResponse {
-        StreamResponse(url: URL(string: "https://qq.com/offline-fixture")!, quality: AudioQuality.standard.title,
+        Self.streamRequests += 1
+        if let hook = Self.streamHook { return try await hook(quality) }
+        return StreamResponse(url: URL(string: "https://qq.com/offline-fixture")!, quality: AudioQuality.standard.title,
                        resolvedQuality: .standard, availableQualities: [.standard, .high])
     }
     func lyrics(track: Track) async throws -> LyricsResponse { LyricsResponse(lines: []) }
 }
 
 @MainActor final class WidgetPlaybackPublisher {
-    func update(title: String, artist: String, position: Double, duration: Double, isPlaying: Bool, lyrics: [LyricLine], lyricsRevision: UInt64) {}
+    func update(track: Track, position: Double, duration: Double, isPlaying: Bool, wantsPlayback: Bool,
+                lyrics: [LyricLine], lyricsRevision: UInt64, clockChanged: Bool = false) {}
     func clear() {}
 }
 
@@ -105,9 +110,11 @@ struct ProbeCredential { var musicID: String }
     var onPlaybackChanged: ((Bool) -> Void)?
     var onReload: ((Track) -> Task<Void, Never>?)?
     var position = 0.0
+    var lyricPlaybackPosition: Double { position }
     var duration = 0.0
     var queue: [Track] = []
     var isPlaying = false
+    var wantsPlayback: Bool { isPlaying }
     var onSelect: ((Track) -> Task<Void, Never>?)?
     var lyricsRevision: UInt64 = 0
     var lyrics: [LyricLine] = []
@@ -119,8 +126,12 @@ struct ProbeCredential { var musicID: String }
     func load(url: URL) throws {}
     func load(urls: [URL]) throws {}
     var actualQuality: AudioQuality?
+    private(set) var replacements = 0
     func load(stream: StreamResponse) throws { actualQuality = stream.resolvedQuality }
-    func replaceStream(_ stream: StreamResponse) throws { actualQuality = stream.resolvedQuality }
+    func replaceStream(_ stream: StreamResponse) throws {
+        replacements += 1
+        actualQuality = stream.resolvedQuality
+    }
     func fail(_ message: String) {}
 }
 
@@ -144,6 +155,8 @@ struct ProbeCredential { var musicID: String }
         QQMusicClient.smsHook = nil
         QQMusicClient.homeHook = nil
         QQMusicClient.playlistsHook = nil
+        QQMusicClient.streamHook = nil
+        QQMusicClient.streamRequests = 0
     }
 
     @MainActor private static func checkCatalogPaging(bookmarks: PlaybackBookmarkFiles) async {
@@ -301,6 +314,33 @@ struct ProbeCredential { var musicID: String }
         precondition(offline.selectedAudioQuality == .high && offline.player.actualQuality == nil)
         UserDefaults.standard.set(originalPreference, forKey: "playback.audioQuality")
         precondition(offline.player.currentTrack?.id == track.id && offline.player.position == 72)
+        offline.player.actualQuality = .standard
+        let before = QQMusicClient.streamRequests
+        for playing in [false, true] {
+            offline.player.isPlaying = playing
+            await offline.changeAudioQuality(to: .standard)
+            precondition(offline.player.position == 72 && offline.player.isPlaying == playing)
+            precondition(offline.player.replacements == 0 && QQMusicClient.streamRequests == before)
+        }
+        // The service can return the current audio when a requested tier falls back.
+        await offline.changeAudioQuality(to: .high)
+        precondition(offline.player.replacements == 0 && QQMusicClient.streamRequests == before + 1)
+        let pending = Gate<StreamResponse>()
+        QQMusicClient.streamHook = { _ in try await pending.wait() }
+        let switching = Task { await offline.changeAudioQuality(to: .high) }
+        await ready(pending)
+        await offline.changeAudioQuality(to: .high)
+        precondition(QQMusicClient.streamRequests == before + 2)
+        await offline.changeAudioQuality(to: .standard)
+        let high = StreamResponse(url: URL(string: "https://qq.com/offline-fixture")!, quality: AudioQuality.high.title,
+                                  resolvedQuality: .high, availableQualities: [.standard, .high])
+        pending.succeed(high)
+        await switching.value
+        precondition(offline.player.replacements == 0 && !offline.isChangingAudioQuality)
+        QQMusicClient.streamHook = { _ in high }
+        await offline.changeAudioQuality(to: .high)
+        precondition(offline.player.replacements == 1 && offline.player.actualQuality == .high)
+        print("PASS: selecting active quality, duplicate and superseded requests, and fallback retain the active item")
         await offline.logout()
         precondition(bookmarks.read(owner: owner) == nil && offline.player.currentTrack == nil)
         print("PASS: offline playback restore, account isolation and logout cleanup")
