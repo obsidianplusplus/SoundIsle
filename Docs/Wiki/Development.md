@@ -13,7 +13,7 @@ xcodebuild -project SoundIsle.xcodeproj -scheme SoundIsle \
   -derivedDataPath build
 ```
 
-真机目标需要开发者自己的 Team 与 Bundle Identifier。不要将个人证书、描述文件、账号凭证或设备标识提交到仓库。
+主应用和小组件扩展使用同一开发团队签名。项目级构建设置 `SOUNDISLE_APP_GROUP` 对应两个目标共用的 App Group，安装步骤见[快速开始](Getting-Started.md)。不要将个人证书、描述文件、账号凭证或设备标识提交到仓库。
 
 ## 主要模块
 
@@ -25,6 +25,8 @@ xcodebuild -project SoundIsle.xcodeproj -scheme SoundIsle \
 | `App/Core/QQMusicClient.swift` | 腾讯服务请求、协议会话与数据转换 |
 | `App/Core/QQDeviceIdentity.swift` | 本机生成的协议设备档案与 QIMEI 初始化 |
 | `App/Core/QQRequestSigner.swift` | 请求签名与歌词解密 |
+| `App/Core/PlaybackBookmark.swift` | 本机保存的曲目、队列与进度 |
+| `Widgets/`、`Shared/` | 空间小组件与共享的曲目显示信息 |
 | `App/Core/CredentialVault.swift` | 系统钥匙串中的凭证读写 |
 | `App/Views/` | 发现、音乐库、账号与播放器界面 |
 | `App/Resources/` | 图标与随附音频 |

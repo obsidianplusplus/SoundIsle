@@ -103,6 +103,41 @@ nonisolated final class SoundIsleUITests: XCTestCase {
         capture(app, "10-当前歌词切换")
     }
 
+    @MainActor func testLastSongPositionAndQueueSurviveRelaunch() {
+        let app = launchDemo()
+        app.buttons["discover.play"].tap()
+        app.buttons["player.expand"].tap()
+        let pause = hittableButton("player.playPause", in: app)
+        expectation(for: NSPredicate(format: "label == %@", "暂停"), evaluatedWith: pause)
+        waitForExpectations(timeout: 8)
+        pause.tap()
+
+        let lyrics = app.scrollViews["lyrics.scroll"]
+        let target = app.buttons["lyrics.line.16.0"]
+        for _ in 0..<3 where !target.isHittable { lyrics.swipeUp() }
+        target.tap()
+        let elapsed = app.staticTexts["player.elapsed"]
+        expectation(for: NSPredicate(format: "label == %@", "0:16"), evaluatedWith: elapsed)
+        waitForExpectations(timeout: 5)
+
+        app.terminate()
+        app.launch()
+        let barTitle = app.staticTexts["player.bar.title"]
+        XCTAssertTrue(barTitle.waitForExistence(timeout: 10))
+        XCTAssertEqual(barTitle.label, "潮汐来信")
+        app.buttons["player.expand"].tap()
+        XCTAssertTrue(elapsed.waitForExistence(timeout: 5))
+        XCTAssertEqual(elapsed.label, "0:16")
+        let play = hittableButton("player.playPause", in: app)
+        XCTAssertEqual(play.label, "播放")
+        play.tap()
+        expectation(for: NSPredicate(format: "label IN %@", ["0:17", "0:18", "0:19", "0:20"]), evaluatedWith: elapsed)
+        waitForExpectations(timeout: 8)
+        hittableButton("player.next", in: app).tap()
+        expectation(for: NSPredicate(format: "label == %@", "环城夜航"), evaluatedWith: app.staticTexts["player.nowPlaying.title"])
+        waitForExpectations(timeout: 5)
+    }
+
     @MainActor func testLikeAndUnlikeLocalTrack() {
         let app = launchDemo()
         search("潮汐", in: app)

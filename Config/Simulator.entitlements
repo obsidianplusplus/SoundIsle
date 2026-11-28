@@ -4,6 +4,8 @@
 <dict>
     <!-- Used only for xrsimulator builds without a development team. Hardware
          builds must use the identifiers supplied by their real signing team. -->
+    <key>com.apple.security.application-groups</key>
+    <array><string>$(SOUNDISLE_APP_GROUP)</string></array>
     <key>application-identifier</key>
     <string>SOUNDISLE0.$(PRODUCT_BUNDLE_IDENTIFIER)</string>
     <key>keychain-access-groups</key>

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Native URLSession implementation of QQ Music protocol calls. No backend required.
+import AVFoundation
 import Foundation
 
 struct QQCredential: Codable, Sendable {
@@ -21,7 +22,12 @@ final class QQMusicClient {
     private var ownedRecords: [String: [String: Any]] = [:]
     private var generation = 0
 
-    init(credentialData: Data? = nil, session injectedSession: URLSession? = nil) {
+    typealias AudioTrackInspection = @MainActor (AudioQuality, URL) async throws -> Bool
+    private let inspectAudioTrack: AudioTrackInspection
+
+    init(credentialData: Data? = nil, session injectedSession: URLSession? = nil,
+         inspectAudioTrack: @escaping AudioTrackInspection = QQMusicClient.inspectSpatialTrack) {
+        self.inspectAudioTrack = inspectAudioTrack
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 25
         config.timeoutIntervalForResource = 45
@@ -207,8 +213,19 @@ final class QQMusicClient {
                   let actual = AudioQuality(filename: filename) else { continue }
             if sources[actual] == nil { sources[actual] = candidates }
         }
-        guard let resolved = quality.fallbackOrder.first(where: { sources[$0]?.isEmpty == false }),
-              let candidates = sources[resolved] else {
+        var pending = sources.filter { $0.key.requiresInspection }
+        sources = sources.filter { !$0.key.requiresInspection }
+        let remainingMixes = qualities.filter { $0.requiresInspection && $0 != quality }
+        var selection: AudioQuality?
+        for option in quality.fallbackOrder + remainingMixes {
+            try Task.checkCancellation()
+            if let urls = pending.removeValue(forKey: option),
+               let playable = await playableSpatialSource(for: option, urls: urls) {
+                sources[option] = [playable] + urls.filter { $0 != playable }
+            }
+            if sources[option] != nil { selection = option; break }
+        }
+        guard let resolved = selection, let candidates = sources[resolved] else {
             throw MusicError.message("这首歌暂不可播放，请检查会员权益、版权地区或设备限制。")
         }
         guard let preferred = candidates.first else {
@@ -216,21 +233,72 @@ final class QQMusicClient {
         }
         return StreamResponse(url: preferred, quality: resolved.streamLabel, urls: candidates,
             requestedQuality: quality, resolvedQuality: resolved,
-            availableQualities: qualities.filter { sources[$0]?.isEmpty == false })
+            availableQualities: qualities.filter { sources[$0] != nil }, sourcesToInspect: pending)
+    }
+
+    /// Only the selected mix is inspected before playback. Additional authorized
+    /// mixes can be inspected while the current song is already playing.
+    func playableSpatialSource(for quality: AudioQuality, urls: [URL]) async -> URL? {
+        for url in urls.prefix(2) {
+            guard !Task.isCancelled else { return nil }
+            do { return try await inspectAudioTrack(quality, url) ? url : nil }
+            catch { continue } // A transport failure may only affect one CDN.
+        }
+        return nil
+    }
+
+    static func inspectSpatialTrack(_ quality: AudioQuality, url: URL) async throws -> Bool {
+        let asset = AVURLAsset(url: url)
+        // Restrict the delay even when a media server accepts the connection but stalls.
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(3))
+            asset.cancelLoading()
+        }
+        defer { timeout.cancel() }
+        return try await withTaskCancellationHandler {
+            guard try await asset.load(.isPlayable) else { return false }
+            let tracks = try await asset.loadTracks(withMediaType: .audio)
+            var hasMatchingTrack = false
+            for track in tracks {
+                guard try await track.load(.isEnabled) else { continue }
+                let (playable, decodable, descriptions) = try await track.load(.isPlayable, .isDecodable, .formatDescriptions)
+                // An MP4 with only a playable stereo fallback must not advertise DTS or Dolby.
+                guard playable, decodable, !descriptions.isEmpty, descriptions.allSatisfy({ description in
+                    guard let format = description.audioStreamBasicDescription else { return false }
+                    let bytes = withUnsafeBytes(of: format.mFormatID.bigEndian) { Array($0) }
+                    let codec = String(decoding: bytes, as: UTF8.self)
+                    return quality.matchesSpatialTrack(codec: codec, channels: format.mChannelsPerFrame)
+                }) else { return false }
+                hasMatchingTrack = true
+            }
+            return hasMatchingTrack
+        } onCancel: { asset.cancelLoading() }
     }
 
     func lyrics(track: Track) async throws -> LyricsResponse {
+        let requestGeneration = generation
+        do {
+            let result = try await fetchLyrics(track: track, wordTimed: true)
+            if !result.lines.isEmpty { return result }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // Some songs expose only the ordinary LRC endpoint.
+        }
+        try Task.checkCancellation()
+        guard generation == requestGeneration else { throw CancellationError() }
+        return try await fetchLyrics(track: track, wordTimed: false)
+    }
+
+    private func fetchLyrics(track: Track, wordTimed: Bool) async throws -> LyricsResponse {
         let result = try await cgi(module: "music.musichallSong.PlayLyricInfo", method: "GetPlayLyricInfo",
-            param: ["songMid": track.id, "crypt": 1, "lrc_t": 0, "qrc": 0, "qrc_t": 0,
+            param: ["songMid": track.id, "crypt": 1, "lrc_t": 0, "qrc": wordTimed ? 1 : 0, "qrc_t": 0,
                     "roma": 0, "roma_t": 0, "trans": 1, "trans_t": 0,
                     "needSingingAnnotations": false, "type": 1])
         let plain = try QQRequestSigner.decodeLyric(result.string("lyric"))
-        let translated = try QQRequestSigner.decodeLyric(result.string("trans"))
-        let translations = Dictionary(QQRequestSigner.parseLRC(translated).map { ($0.time, $0.text) }, uniquingKeysWith: { _, new in new })
-        let lines = QQRequestSigner.parseLRC(plain).map { line in
-            LyricLine(time: line.time, text: line.text, translation: translations[line.time])
-        }
-        return LyricsResponse(lines: lines)
+        let lines = QQRequestSigner.parseLyrics(plain)
+        let translated = (try? QQRequestSigner.decodeLyric(result.string("trans"))) ?? ""
+        return LyricsResponse(lines: QQRequestSigner.addingTranslations(QQRequestSigner.parseLyrics(translated), to: lines))
     }
 
     func createPlaylist(title: String) async throws -> MusicPlaylist {

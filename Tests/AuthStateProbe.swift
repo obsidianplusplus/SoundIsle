@@ -84,22 +84,38 @@ struct ProbeCredential { var musicID: String }
     func addToPlaylist(track: Track, playlist: MusicPlaylist) async throws {}
     func removeFromPlaylist(track: Track, playlist: MusicPlaylist) async throws {}
     func setLike(track: Track, liked: Bool) async throws {}
+    func playableSpatialSource(for quality: AudioQuality, urls: [URL]) async -> URL? { nil }
     func stream(track: Track, quality: AudioQuality = .standard) async throws -> StreamResponse {
-        StreamResponse(url: URL(string: "https://qq.com/offline-fixture")!, quality: "Offline fixture")
+        StreamResponse(url: URL(string: "https://qq.com/offline-fixture")!, quality: AudioQuality.standard.title,
+                       resolvedQuality: .standard, availableQualities: [.standard, .high])
     }
     func lyrics(track: Track) async throws -> LyricsResponse { LyricsResponse(lines: []) }
 }
 
+@MainActor final class WidgetPlaybackPublisher {
+    func update(title: String, artist: String, position: Double, duration: Double, isPlaying: Bool) {}
+    func clear() {}
+}
+
 @MainActor final class PlayerController {
+    var onPlaybackChanged: ((Bool) -> Void)?
+    var onReload: ((Track) -> Void)?
+    var position = 0.0
+    var duration = 0.0
+    var queue: [Track] = []
+    var isPlaying = false
     var onSelect: ((Track) -> Void)?
     var lyrics: [LyricLine] = []
     var currentTrack: Track?
     func stop() { currentTrack = nil }
-    func prepare(_ track: Track, context: [Track]) { currentTrack = track }
+    func prepare(_ track: Track, context: [Track], bookmark: PlaybackBookmark? = nil) {
+        currentTrack = track; queue = context; position = bookmark?.position ?? 0; duration = track.duration
+    }
     func load(url: URL) throws {}
     func load(urls: [URL]) throws {}
-    func load(stream: StreamResponse) throws {}
-    func replaceStream(_ stream: StreamResponse) throws {}
+    var actualQuality: AudioQuality?
+    func load(stream: StreamResponse) throws { actualQuality = stream.resolvedQuality }
+    func replaceStream(_ stream: StreamResponse) throws { actualQuality = stream.resolvedQuality }
     func fail(_ message: String) {}
 }
 
@@ -125,10 +141,13 @@ struct ProbeCredential { var musicID: String }
     }
 
     @MainActor static func main() async {
+        let scratch = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let bookmarks = PlaybackBookmarkFiles(directory: scratch)
         if ProcessInfo.processInfo.arguments.contains("--ui-testing-demo") {
             resetFixtures()
             CredentialVault.saved = Data("preserved-account".utf8)
-            let store = AppStore()
+            let store = AppStore(bookmarks: bookmarks)
             await store.start()
             precondition(store.isDemo && !store.isAuthenticated)
             precondition(CredentialVault.saved == Data("preserved-account".utf8))
@@ -144,7 +163,7 @@ struct ProbeCredential { var musicID: String }
         QQMusicClient.profileHook = { _ in try await restoration.wait() }
         QQMusicClient.loginHook = { _ in UserProfile(id: "new-account", nickname: "new-account") }
         QQMusicClient.homeHook = { try await home.wait() }
-        let first = AppStore()
+        let first = AppStore(bookmarks: bookmarks)
         let restoreTask = Task { await first.start() }
         await ready(restoration)
         let loginTask = Task { await first.login(phone: phone, code: code, countryCode: "86") }
@@ -165,7 +184,7 @@ struct ProbeCredential { var musicID: String }
         let currentSMS = Gate<SMSChallenge>()
         QQMusicClient.loginHook = { _ in try await cancelledLogin.wait() }
         QQMusicClient.smsHook = { try await currentSMS.wait() }
-        let second = AppStore()
+        let second = AppStore(bookmarks: bookmarks)
         let oldTask = Task { await second.login(phone: phone, code: code, countryCode: "86") }
         await ready(cancelledLogin)
         second.enterDemo()
@@ -185,7 +204,7 @@ struct ProbeCredential { var musicID: String }
         let obsoleteHome = Gate<HomeResponse>()
         QQMusicClient.loginHook = { _ in UserProfile(id: "account", nickname: "account") }
         QQMusicClient.homeHook = { try await obsoleteHome.wait() }
-        let third = AppStore()
+        let third = AppStore(bookmarks: bookmarks)
         let loadingLogin = Task { await third.login(phone: phone, code: code, countryCode: "86") }
         await ready(obsoleteHome)
         await third.logout()
@@ -199,7 +218,7 @@ struct ProbeCredential { var musicID: String }
         resetFixtures()
         let oldSMS = Gate<SMSChallenge>()
         QQMusicClient.smsHook = { try await oldSMS.wait() }
-        let fourth = AppStore()
+        let fourth = AppStore(bookmarks: bookmarks)
         let pendingSMS = Task { await fourth.requestSMS(phone: phone, countryCode: "86") }
         await ready(oldSMS)
         fourth.phoneInputChanged()
@@ -207,5 +226,34 @@ struct ProbeCredential { var musicID: String }
         let oldSMSResult = await pendingSMS.value
         precondition(!oldSMSResult && fourth.captchaURL == nil && fourth.authMessage == nil && !fourth.isAuthenticating)
         print("PASS 5/6: changed phone discards a stale CAPTCHA response")
+
+        // An offline cold launch can display the saved track before the profile
+        // service responds. Changing accounts cannot adopt a previous bookmark.
+        resetFixtures()
+        let owner = PlaybackBookmarkFiles.account("saved-listener")
+        let track = Track(id: "song", title: "Saved song", artist: "Artist", album: "Album", duration: 180)
+        let bookmark = PlaybackBookmark(owner: owner, track: track, queue: [track], position: 72, duration: 180)
+        try! bookmarks.write(bookmark)
+        precondition(bookmarks.read(owner: PlaybackBookmarkFiles.account("another-listener")) == nil)
+        CredentialVault.saved = Data("saved-listener".utf8)
+        QQMusicClient.profileHook = { _ in throw URLError(.notConnectedToInternet) }
+        let offline = AppStore(bookmarks: bookmarks)
+        precondition(offline.player.currentTrack?.id == track.id && offline.player.position == 72)
+        precondition(!offline.player.isPlaying && !offline.isLocalPlayback)
+        await offline.start()
+        let qualityDeadline = Date().addingTimeInterval(5)
+        while offline.isLookingUpQualities {
+            precondition(Date() < qualityDeadline)
+            await Task.yield()
+        }
+        precondition(offline.qualityChoices == [.standard, .high])
+        let originalPreference = UserDefaults.standard.object(forKey: "playback.audioQuality")
+        await offline.changeAudioQuality(to: .high)
+        UserDefaults.standard.set(originalPreference, forKey: "playback.audioQuality")
+        precondition(offline.selectedAudioQuality == .high && offline.player.actualQuality == nil)
+        precondition(offline.player.currentTrack?.id == track.id && offline.player.position == 72)
+        await offline.logout()
+        precondition(bookmarks.read(owner: owner) == nil && offline.player.currentTrack == nil)
+        print("PASS: offline playback restore, account isolation and logout cleanup")
     }
 }

@@ -15,7 +15,7 @@
 2. 使用 Xcode 打开 `SoundIsle.xcodeproj`。
 3. 选择 `SoundIsle` scheme。
 4. 选择 visionOS 模拟器，或已配对的 Apple Vision Pro。
-5. 如需安装到真机，在应用 target 的 **Signing & Capabilities** 中选择自己的开发团队，并设置可用的 Bundle Identifier。
+5. 如需安装到真机，为 SoundIsle 和 SoundIsleWidgets 选择同一开发团队。扩展的 Bundle Identifier 以主应用的标识加点号开头。两个目标都需启用 App Groups，使用同一个已注册的组，并将项目构建设置 SOUNDISLE_APP_GROUP 设为该组标识。
 6. 点击 **Run**。
 
 模拟器使用项目自带的模拟器签名配置。安装到真机需要安装者自己的开发者签名；不同团队签名的应用不能作为通用真机安装包使用。

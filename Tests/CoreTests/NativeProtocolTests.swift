@@ -31,6 +31,41 @@ struct QQRequestSignerTests {
         #expect(lines.map(\.text) == ["第一行", "第一行", "第二行"])
     }
 
+    @Test func readsWordTimingsFromQRCXMLAndPreservesEscapedLyrics() throws {
+        let source = """
+        <QrcInfos><LyricInfo><Lyric_1 LyricContent="[ti:Example]
+        [1207,2000]微(1207,300)光(2000,350)&amp;风(2400,807)
+        [4000,800]再见(4030,500)！"/></LyricInfo></QrcInfos>
+        """
+        let lines = QQRequestSigner.parseLyrics(source)
+        #expect(lines.map(\.time) == [1.207, 4.0])
+        #expect(lines.map(\.text) == ["微光&风", "再见！"])
+        let first = try #require(lines.first)
+        #expect(first.highlight(at: 1.2, endingAt: 4) == LyricHighlight())
+        #expect(first.highlight(at: 1.3, endingAt: 4) == LyricHighlight(completed: 0, hasCurrent: true))
+        #expect(first.highlight(at: 1.9, endingAt: 4) == LyricHighlight(completed: 1))
+        #expect(first.highlight(at: 2.81, endingAt: 4) == LyricHighlight(completed: 3, hasCurrent: true))
+        #expect(first.highlight(at: 3.3, endingAt: 4) == LyricHighlight(completed: 4))
+        let translated = QQRequestSigner.parseLyrics("[00:01.21]First\n[00:08.0]Unrelated")
+        let merged = QQRequestSigner.addingTranslations(translated, to: lines)
+        #expect(merged.map(\.translation) == ["First", nil])
+        #expect(merged.first?.cues?.count == 3)
+    }
+
+    @Test func interpolatesWholeGraphemesAndSeeksBackwardWithLineOnlyLyrics() throws {
+        let line = try #require(QQRequestSigner.parseLyrics("[00:10.00]你👩🏽‍🎤é好").first)
+        #expect(line.cues == nil)
+        #expect(line.text.count == 4)
+        #expect(line.highlight(at: 14.0, endingAt: 14) == LyricHighlight(completed: 4))
+        #expect(line.highlight(at: 11.1, endingAt: 14) == LyricHighlight(completed: 1, hasCurrent: true))
+        #expect(line.highlight(at: 9.9, endingAt: 14) == LyricHighlight())
+    }
+
+    @Test func overlappingWordDurationsHandOffAtNextOnset() throws {
+        let line = try #require(QQRequestSigner.parseLyrics("[1000,500]a(1000,500)b(1100,100)").first)
+        #expect(line.highlight(at: 1.15, endingAt: 1.5) == LyricHighlight(completed: 1, hasCurrent: true))
+    }
+
     @Test func decodesPlainAndBase64Lyrics() throws {
         let source = "[00:01.25]第一行\n[00:08.00]第二行"
         #expect(try QQRequestSigner.decodeLyric(source) == source)

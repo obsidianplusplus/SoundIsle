@@ -53,6 +53,70 @@ enum QQRequestSigner {
         return result
     }
 
+    static func parseLyrics(_ source: String) -> [LyricLine] {
+        var body = source
+        if source.contains("LyricContent=") {
+            let delegate = QRCDocument()
+            let parser = XMLParser(data: Data(source.utf8))
+            parser.delegate = delegate
+            guard parser.parse(), let content = delegate.content else { return [] }
+            body = content
+        }
+
+        // XML readers normalize physical newlines inside attributes to spaces. The timing
+        // headers delimit the rows in both XML-wrapped and standalone QRC.
+        let headers = body.matches(of: #/\[(\d{1,10}),(\d{1,10})\]/#)
+        guard !headers.isEmpty else { return parseLRC(body) }
+        var values: [Double: LyricLine] = [:]
+        for (index, header) in headers.enumerated() {
+            guard let milliseconds = Double(header.output.1) else { continue }
+            let start = milliseconds / 1000
+            let end = index + 1 < headers.count ? headers[index + 1].range.lowerBound : body.endIndex
+            let row = body[header.range.upperBound..<end].trimmingCharacters(in: .newlines)
+            let tokens = row.matches(of: #/\((\d{1,10}),(\d{1,10})\)/#)
+            var cues: [LyricCue] = []
+            var text = ""
+            var previousEnd = row.startIndex
+            for token in tokens {
+                let fragment = String(row[previousEnd..<token.range.lowerBound])
+                previousEnd = token.range.upperBound
+                guard !fragment.isEmpty,
+                      let cueStart = Double(token.output.1), let duration = Double(token.output.2) else { continue }
+                text += fragment
+                cues.append(LyricCue(text: fragment, start: cueStart / 1000, duration: duration / 1000))
+            }
+            let tail = String(row[previousEnd...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            text += tail
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            if !tail.isEmpty, !cues.isEmpty { cues[cues.count - 1].text += tail }
+            let ordered = zip(cues, cues.dropFirst()).allSatisfy { $0.start <= $1.start }
+            if ordered {
+                for i in cues.indices.dropLast() {
+                    cues[i].duration = min(cues[i].duration, cues[i + 1].start - cues[i].start)
+                }
+            }
+            values[start] = LyricLine(time: start, text: text, cues: ordered && !cues.isEmpty ? cues : nil)
+        }
+        return values.values.sorted { $0.time < $1.time }
+    }
+
+    static func addingTranslations(_ translated: [LyricLine], to lines: [LyricLine]) -> [LyricLine] {
+        guard !translated.isEmpty else { return lines }
+        var candidate = 0
+        return lines.map { line in
+            // QRC uses milliseconds; the companion LRC can round the same start to centiseconds.
+            while candidate + 1 < translated.count,
+                  abs(translated[candidate + 1].time - line.time) < abs(translated[candidate].time - line.time) {
+                candidate += 1
+            }
+            var result = line
+            if abs(translated[candidate].time - line.time) <= 0.010 {
+                result.translation = translated[candidate].text
+            }
+            return result
+        }
+    }
+
     static func parseLRC(_ content: String) -> [LyricLine] {
         guard let regex = try? NSRegularExpression(pattern: #"\[(\d{1,3}):(\d{2}(?:\.\d+)?)\]"#) else { return [] }
         var values: [Double: String] = [:]
@@ -75,6 +139,15 @@ enum QQRequestSigner {
     }
 }
 
+
+private final class QRCDocument: NSObject, XMLParserDelegate {
+    var content: String?
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
+                qualifiedName qName: String?, attributes attributeDict: [String: String]) {
+        if content == nil { content = attributeDict["LyricContent"] }
+    }
+}
 
 // Copyright (c) 2024 沉默の金 <cmzj@cmzj.org>
 // SPDX-License-Identifier: GPL-3.0-only

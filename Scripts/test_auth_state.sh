@@ -18,6 +18,7 @@ xcrun swiftc \
     -parse-as-library \
     "$project_dir/App/Core/Models.swift" \
     "$project_dir/App/Core/DemoCatalog.swift" \
+    "$project_dir/App/Core/PlaybackBookmark.swift" \
     "$project_dir/App/Core/AppStore.swift" \
     "$project_dir/Tests/AuthStateProbe.swift" \
     -o "$auth_probe_dir/AuthStateProbe"

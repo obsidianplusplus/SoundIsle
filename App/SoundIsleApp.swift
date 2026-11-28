@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct SoundIsleApp: App {
     @State private var store = AppStore()
+    @Environment(\.scenePhase) private var scenePhase
     var body: some Scene {
         WindowGroup {
             AppContainer()
@@ -19,6 +20,9 @@ struct SoundIsleApp: App {
                     }
 #endif
                 }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { store.savePlayback() }
         }
         .defaultSize(width: 1220, height: 820)
         .windowResizability(.contentMinSize)

@@ -167,7 +167,6 @@ struct NowPlayingView: View {
                         .accessibilityIdentifier("player.nowPlaying.close")
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
-                    AudioQualityMenu()
                     Button {
                         showLyrics.toggle()
                     } label: {
@@ -232,7 +231,11 @@ struct NowPlayingView: View {
             VStack(alignment: .leading, spacing: 7) {
                 Text(track.title).font(.title2.weight(.semibold)).lineLimit(2)
                     .accessibilityIdentifier("player.nowPlaying.title")
-                Text(track.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                HStack(spacing: 9) {
+                    Text(track.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    AudioQualityMenu()
+                        .fixedSize()
+                }
             }
             Spacer(minLength: 2)
             Button {
@@ -272,6 +275,7 @@ private struct PlaybackTimeline: View {
             .accessibilityIdentifier("player.seek")
             HStack {
                 Text(DurationText.format(isScrubbing ? draftPosition : store.player.position))
+                    .accessibilityIdentifier("player.elapsed")
                 Spacer()
                 Text(DurationText.format(store.player.duration))
             }
@@ -305,33 +309,35 @@ private struct AudioQualityMenu: View {
     var compact = false
 
     private var displayedTitle: String {
-        if store.isDemo { return "本机音频" }
-        if compact { return store.player.actualQuality?.title ?? "音质" }
-        return store.player.currentTrack == nil ? "音质偏好" : store.player.qualityLabel
+        if store.isLocalPlayback { return "本机音频" }
+        return store.selectedAudioQuality?.title ?? "音质"
     }
 
     var body: some View {
         Menu {
-            if store.isDemo {
+            if store.isLocalPlayback {
                 Text("体验模式使用随附的本机音频")
                 Text("登录后可选择在线歌曲的播放音质")
             } else {
-                ForEach(AudioQuality.allCases) { quality in
+                ForEach(store.qualityChoices) { quality in
                     Button {
                         Task { await store.changeAudioQuality(to: quality) }
                     } label: {
-                        let available = isAvailable(quality)
-                        let title = available ? "\(quality.title) · \(quality.detail)" : "\(quality.title) · 当前歌曲不可用"
-                        if store.player.actualQuality == quality {
+                        let title = quality.streamLabel
+                        if store.selectedAudioQuality == quality {
                             Label(title, systemImage: "checkmark")
                         } else {
                             Text(title)
                         }
                     }
-                    .disabled(!isAvailable(quality) || store.isChangingAudioQuality || store.isResolvingPlayback)
+                    .disabled(store.isChangingAudioQuality || store.isResolvingPlayback)
                 }
-                if store.player.currentTrack == nil {
+                if store.qualityChoices.isEmpty {
+                    Text(store.isLookingUpQualities ? "正在识别本曲音质" : "暂无可选音源")
+                } else if store.player.currentTrack == nil {
                     Text("将用于下一首在线歌曲")
+                } else if store.qualityChoices.contains(where: \.requiresInspection) {
+                    Text("空间音源的实际输出由系统和当前音频设备决定")
                 }
             }
         } label: {
@@ -344,20 +350,17 @@ private struct AudioQualityMenu: View {
                 Text(displayedTitle)
                 if compact { Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)) }
             }
-            .font(compact ? .system(size: 10, weight: .semibold) : .subheadline)
-            .foregroundStyle(theme.accent)
-            .padding(.horizontal, compact ? 8 : 0)
-            .padding(.vertical, compact ? 4 : 0)
-            .background(compact ? theme.accent.opacity(0.12) : .clear, in: Capsule())
+            .font(compact ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
+            .foregroundStyle(theme.onAccent)
+            .padding(.horizontal, compact ? 9 : 13)
+            .padding(.vertical, compact ? 4 : 7)
+            .background(theme.accent, in: Capsule())
         }
         .buttonStyle(.borderless)
-        .accessibilityLabel(store.isDemo ? "本机体验音频" : "播放音质，\(store.player.qualityLabel)")
+        .accessibilityLabel(store.isLocalPlayback ? "本机体验音频" : "播放音质，\(store.player.qualityLabel)")
         .accessibilityIdentifier(compact ? "player.quality.compact" : "player.quality")
     }
 
-    private func isAvailable(_ quality: AudioQuality) -> Bool {
-        store.player.currentTrack == nil || store.availableAudioQualities.contains(quality)
-    }
 }
 
 private struct LyricsPanel: View {
@@ -377,18 +380,19 @@ private struct LyricsPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                Label(store.isDemo ? "此刻的声音" : "歌词", systemImage: "quote.bubble")
-                    .font(.subheadline.weight(.medium))
-                Spacer()
-                Text(store.isDemo ? "器乐体验" : (followsPlayback ? "自动跟随" : "浏览歌词"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            if store.player.lyrics.isEmpty {
-                ContentUnavailableView("听见旋律的留白", systemImage: "music.note", description: Text("这首歌暂时没有可显示的歌词。"))
-            } else {
+            Label(store.isLocalPlayback ? "此刻的声音" : "歌词", systemImage: "quote.bubble")
+                .font(.subheadline.weight(.medium))
+            if !store.player.lyrics.isEmpty {
                 lyricScroll
+            } else if store.isLoadingLyrics {
+                ProgressView("正在载入歌词")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if store.player.currentTrack != nil, !store.isLocalPlayback,
+                      store.player.actualQuality == nil, store.player.errorMessage == nil {
+                ContentUnavailableView("播放后载入歌词", systemImage: "quote.bubble",
+                                       description: Text("点按播放，从上次的位置继续。"))
+            } else {
+                ContentUnavailableView("听见旋律的留白", systemImage: "music.note", description: Text("这首歌暂时没有可显示的歌词。"))
             }
         }
         .padding(24)
@@ -400,8 +404,11 @@ private struct LyricsPanel: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        ForEach(store.player.lyrics) { line in
-                            LyricRow(line: line, isActive: line.id == activeID, motion: lineMotion) {
+                        let lines = store.player.lyrics
+                        let current = activeID
+                        ForEach(lines.enumerated(), id: \.element.id) { index, line in
+                            let end = index + 1 < lines.count ? lines[index + 1].time : store.player.duration
+                            LyricRow(line: line, end: end, isActive: line.id == current, motion: lineMotion) {
                                 followsPlayback = true
                                 store.player.seek(to: line.time)
                                 center(line.id, using: proxy, animated: !reduceMotion)
@@ -446,6 +453,7 @@ private struct LyricsPanel: View {
                                 center(activeID ?? store.player.lyrics.first?.id, using: proxy, animated: !reduceMotion)
                             } label: {
                                 Label("回到当前歌词", systemImage: "arrow.uturn.backward")
+                                    .labelStyle(.iconOnly)
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(theme.onAccent)
                             }
@@ -455,7 +463,7 @@ private struct LyricsPanel: View {
                             .transition(.opacity)
                         }
                     }
-                    .animation(.easeOut(duration: 0.15), value: followsPlayback)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: followsPlayback)
                 }
             }
         }
@@ -477,6 +485,7 @@ private struct LyricRow: View {
     @Environment(\.soundIsleTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let line: LyricLine
+    let end: Double
     let isActive: Bool
     let motion: Animation
     let select: () -> Void
@@ -491,7 +500,13 @@ private struct LyricRow: View {
                 VStack(alignment: .leading, spacing: 10) {
                     // Reserve the larger layout for every row. Scaling preserves wrapping and
                     // keeps adjacent lines from jumping when the active lyric changes.
-                    Text(line.text)
+                    Group {
+                        if isActive {
+                            KaraokeText(line: line, end: end)
+                        } else {
+                            Text(verbatim: line.text)
+                        }
+                    }
                         .font(.system(size: 32, weight: .semibold))
                         .lineSpacing(6)
                         .fixedSize(horizontal: false, vertical: true)
@@ -517,6 +532,44 @@ private struct LyricRow: View {
         .accessibilityValue(isActive ? "当前歌词" : "")
         .accessibilityAddTraits(isActive ? .isSelected : [])
         .accessibilityIdentifier("lyrics.line.\(line.id)")
+    }
+}
+
+/// Only the active row samples the clock. Text remains a single paragraph for wrapping,
+/// bidirectional layout, and accessibility while the color boundary moves through it.
+private struct KaraokeText: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.soundIsleTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let line: LyricLine
+    let end: Double
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 24, paused: !store.player.isPlaying || reduceMotion)) { _ in
+            let position = reduceMotion ? store.player.position : store.player.lyricPlaybackPosition
+            let highlight = line.highlight(at: position, endingAt: end)
+            Text(styled(highlight))
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func styled(_ highlight: LyricHighlight) -> AttributedString {
+        let boundary = line.text.index(line.text.startIndex, offsetBy: highlight.completed,
+                                       limitedBy: line.text.endIndex) ?? line.text.endIndex
+        var sung = AttributedString(line.text[..<boundary])
+        sung.foregroundColor = theme.accent
+
+        var remaining = line.text[boundary...]
+        if highlight.hasCurrent, let character = remaining.first {
+            var current = AttributedString(String(character))
+            current.foregroundColor = .white
+            current.underlineStyle = .single
+            sung += current
+            remaining = remaining.dropFirst()
+        }
+        var upcoming = AttributedString(remaining)
+        upcoming.foregroundColor = .white.opacity(0.68)
+        return sung + upcoming
     }
 }
 

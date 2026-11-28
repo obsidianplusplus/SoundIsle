@@ -43,11 +43,47 @@ struct UserProfile: Codable, Sendable {
     var membership: String? = nil
 }
 
+struct LyricCue: Codable, Sendable {
+    var text: String
+    var start: Double
+    var duration: Double
+}
+
+struct LyricHighlight: Equatable {
+    var completed = 0
+    var hasCurrent = false
+}
+
 struct LyricLine: Codable, Identifiable, Sendable {
     var time: Double
     var text: String
     var translation: String? = nil
+    var cues: [LyricCue]? = nil
     var id: Double { time }
+
+    /// Counts extended grapheme clusters, so an emoji or accented letter lights up as one character.
+    func highlight(at position: Double, endingAt end: Double) -> LyricHighlight {
+        let timings: [LyricCue]
+        if let cues, !cues.isEmpty {
+            timings = cues
+        } else {
+            // Line-only lyrics have no syllable clock. Distribute the characters over the line.
+            let duration = end.isFinite && end > time ? end - time : max(2, Double(text.count) * 0.3)
+            timings = [LyricCue(text: text, start: time, duration: duration)]
+        }
+        var completed = 0
+        for cue in timings {
+            if position < cue.start { break }
+            let count = cue.text.count
+            if count > 0, position < cue.start + cue.duration, cue.duration > 0 {
+                let fraction = (position - cue.start) / cue.duration
+                let offset = min(count - 1, Int(fraction * Double(count)))
+                return LyricHighlight(completed: completed + offset, hasCurrent: true)
+            }
+            completed += count
+        }
+        return LyricHighlight(completed: completed)
+    }
 }
 
 struct HomeResponse: Codable, Sendable { var playlists: [MusicPlaylist]; var tracks: [Track] }
@@ -55,62 +91,95 @@ struct PlaylistsResponse: Codable, Sendable { var playlists: [MusicPlaylist] }
 struct TracksResponse: Codable, Sendable { var tracks: [Track]; var hasMore: Bool? = nil; var nextPage: Int? = nil }
 struct PlaylistResponse: Codable, Sendable { var playlist: MusicPlaylist; var tracks: [Track]; var hasMore: Bool? = nil; var nextPage: Int? = nil }
 struct SearchResponse: Codable, Sendable { var tracks: [Track]; var hasMore: Bool }
-/// Unencrypted formats supported by both QQ's URL service and AVPlayer.
+/// File variants returned by the regular QQ Music URL service.
 enum AudioQuality: String, Codable, CaseIterable, Identifiable, Sendable {
-    case dataSaver, standard, high, lossless, premium, master
+    case lowAAC, dataSaver, standard, highAAC, high, lossless, premium, master
+    case surround51, surround71, dolbyAtmos, dtsX
 
     var id: String { rawValue }
     var title: String {
         switch self {
+        case .lowAAC: "节省流量"
         case .dataSaver: "流畅"
         case .standard: "标准"
+        case .highAAC: "高品质 AAC"
         case .high: "高品质"
         case .lossless: "无损"
         case .premium: "臻品音质"
         case .master: "臻品母带"
+        case .surround51: "臻品全景声 5.1"
+        case .surround71: "臻品全景声 7.1"
+        case .dolbyAtmos: "杜比全景声音源"
+        case .dtsX: "DTS:X 音源"
         }
     }
     var detail: String {
         switch self {
+        case .lowAAC: "AAC · 48 kbps"
         case .dataSaver: "AAC · 96 kbps"
         case .standard: "MP3 · 128 kbps"
+        case .highAAC: "AAC · 192 kbps"
         case .high: "MP3 · 320 kbps"
         case .lossless: "FLAC · 无损"
         case .premium: "FLAC · 臻品"
         case .master: "FLAC · 母带"
+        case .surround51: "FLAC · 5.1"
+        case .surround71: "Ogg · 7.1"
+        case .dolbyAtmos: "Dolby Atmos"
+        case .dtsX: "DTS"
         }
     }
     var streamLabel: String { "\(title) · \(detail)" }
-    var fallbackOrder: [Self] {
+    var requiresInspection: Bool {
         switch self {
-        case .dataSaver: [.dataSaver]
-        case .standard: [.standard, .dataSaver]
-        case .high: [.high, .standard, .dataSaver]
-        case .lossless: [.lossless, .high, .standard, .dataSaver]
-        case .premium: [.premium, .lossless, .high, .standard, .dataSaver]
-        case .master: [.master, .premium, .lossless, .high, .standard, .dataSaver]
+        case .surround51, .surround71, .dolbyAtmos, .dtsX: true
+        default: false
+        }
+    }
+    var fallbackOrder: [Self] {
+        let stereo = Self.allCases.filter { !$0.requiresInspection }
+        // Keep the requested mix first. Prefer lower data rates before trying a
+        // bigger file when the server only offers qualities above the preference.
+        if let index = stereo.firstIndex(of: self) {
+            return Array(stereo[...index].reversed()) + stereo.dropFirst(index + 1)
+        }
+        return [self] + stereo.reversed()
+    }
+    func matchesSpatialTrack(codec: String, channels: UInt32) -> Bool {
+        switch self {
+        case .surround51: codec == "flac" && channels == 6
+        case .surround71: ["flac", "opus", "vorb"].contains(codec) && channels == 8
+        case .dolbyAtmos: ["ec-3", "ac-4", "mlpa"].contains(codec)
+        case .dtsX: ["dtsx", "dtsy", "dtsh", "dtsl"].contains(codec)
+        default: false
+        }
+    }
+    private var fileFormat: (prefix: String, suffix: String) {
+        switch self {
+        case .lowAAC: ("C200", ".m4a")
+        case .dataSaver: ("C400", ".m4a")
+        case .standard: ("M500", ".mp3")
+        case .highAAC: ("C600", ".m4a")
+        case .high: ("M800", ".mp3")
+        case .lossless: ("F000", ".flac")
+        case .premium: ("Q000", ".flac")
+        case .master: ("AI00", ".flac")
+        case .surround51: ("Q001", ".flac")
+        case .surround71: ("Q003", ".ogg")
+        case .dolbyAtmos: ("D004", ".mp4")
+        case .dtsX: ("DT03", ".mp4")
         }
     }
     func filename(songMID: String, mediaMID: String) -> String {
         let stem = mediaMID.isEmpty ? songMID + songMID : mediaMID
-        return switch self {
-        case .dataSaver: "C400\(stem).m4a"
-        case .standard: "M500\(stem).mp3"
-        case .high: "M800\(stem).mp3"
-        case .lossless: "F000\(stem).flac"
-        case .premium: "Q000\(stem).flac"
-        case .master: "AI00\(stem).flac"
-        }
+        return fileFormat.prefix + stem + fileFormat.suffix
     }
     init?(filename: String) {
-        let name = filename.uppercased()
-        if name.hasPrefix("C400"), name.hasSuffix(".M4A") { self = .dataSaver }
-        else if name.hasPrefix("M500"), name.hasSuffix(".MP3") { self = .standard }
-        else if name.hasPrefix("M800"), name.hasSuffix(".MP3") { self = .high }
-        else if name.hasPrefix("F000"), name.hasSuffix(".FLAC") { self = .lossless }
-        else if name.hasPrefix("Q000"), name.hasSuffix(".FLAC") { self = .premium }
-        else if name.hasPrefix("AI00"), name.hasSuffix(".FLAC") { self = .master }
-        else { return nil }
+        let name = filename.lowercased()
+        guard let match = Self.allCases.first(where: {
+            name.hasPrefix($0.fileFormat.prefix.lowercased()) && name.hasSuffix($0.fileFormat.suffix)
+        }) else { return nil }
+        self = match
     }
 }
 
@@ -122,6 +191,7 @@ struct StreamResponse: Codable, Sendable {
     var requestedQuality: AudioQuality? = nil
     var resolvedQuality: AudioQuality? = nil
     var availableQualities: [AudioQuality]? = nil
+    var sourcesToInspect: [AudioQuality: [URL]]? = nil
 
     var qualityNotice: String? {
         guard let requestedQuality, let resolvedQuality, requestedQuality != resolvedQuality else { return nil }

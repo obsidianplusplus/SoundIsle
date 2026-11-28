@@ -226,6 +226,7 @@ struct SettingsView: View {
     @Environment(\.soundIsleTheme) private var theme
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    private var isOnlineTrack: Bool { !store.isLocalPlayback && store.player.currentTrack != nil }
 
     var body: some View {
         @Bindable var player = store.player
@@ -246,27 +247,31 @@ struct SettingsView: View {
                     .padding(.vertical, 8)
                 }
                 Section("播放") {
-                    Picker("在线音质", selection: Binding(
-                        get: { store.preferredAudioQuality },
-                        set: { quality in Task { await store.changeAudioQuality(to: quality) } }
-                    )) {
-                        ForEach(AudioQuality.allCases) { quality in
-                            Text(quality.title).tag(quality)
+                    if store.qualityChoices.isEmpty {
+                        LabeledContent("本曲音质", value: store.isLookingUpQualities ? "正在识别" : "暂无可选音源")
+                    } else {
+                        Picker(isOnlineTrack ? "本曲音质" : "在线音质偏好", selection: Binding(
+                            get: { store.selectedAudioQuality ?? store.preferredAudioQuality },
+                            set: { quality in Task { await store.changeAudioQuality(to: quality) } }
+                        )) {
+                            ForEach(store.qualityChoices) { quality in
+                                Text(quality.title).tag(quality)
+                            }
                         }
+                        .disabled(store.isChangingAudioQuality || store.isResolvingPlayback)
+                        .accessibilityIdentifier("settings.audioQuality")
                     }
-                    .disabled(store.isChangingAudioQuality || store.isResolvingPlayback)
-                    .accessibilityIdentifier("settings.audioQuality")
                     if store.isChangingAudioQuality {
                         HStack(spacing: 10) {
                             ProgressView().controlSize(.small)
                             Text("正在切换音质").font(.caption).foregroundStyle(.secondary)
                         }
-                    } else if !store.isDemo, store.player.currentTrack != nil {
+                    } else if isOnlineTrack {
                         LabeledContent("当前音源", value: store.player.qualityLabel)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    Text(store.isDemo ? "为在线音乐保存音质偏好，体验音频保持原有音质。" : "高品质与无损音源的可用性取决于曲目与账号权益。")
+                    Text(store.isLocalPlayback ? "为在线音乐保存音质偏好，体验音频保持原有音质。" : "播放时只列出当前账号可用的音源。空间音频会在设备识别音轨后出现。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     HStack(spacing: 14) {

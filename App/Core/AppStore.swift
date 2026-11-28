@@ -31,6 +31,9 @@ final class AppStore {
     private(set) var availableAudioQualities: [AudioQuality] = []
     private(set) var isChangingAudioQuality = false
     private(set) var isResolvingPlayback = false
+    private var restoredQualityLookup: Task<Void, Never>?
+    var isLookingUpQualities: Bool { isResolvingPlayback || restoredQualityLookup != nil }
+    private(set) var isLoadingLyrics = false
     var selectedPlaylist: MusicPlaylist?
     var playlistTracks: [Track] = []
     var isPlaylistLoading = false
@@ -44,8 +47,13 @@ final class AppStore {
     let player = PlayerController()
     @ObservationIgnored private var api: QQMusicClient
     @ObservationIgnored private let vault = CredentialVault()
+    @ObservationIgnored private let bookmarks: PlaybackBookmarkFiles
+    @ObservationIgnored private let widgetPublisher = WidgetPlaybackPublisher()
+    @ObservationIgnored private var playbackOwner: String?
+    @ObservationIgnored private var lastBookmarkWrite: ContinuousClock.Instant?
     @ObservationIgnored private var playbackRequest = UUID()
     @ObservationIgnored private var audioQualityRequest = UUID()
+    @ObservationIgnored private var spatialInspection: Task<Void, Never>?
     @ObservationIgnored private var searchRequest = UUID()
     @ObservationIgnored private var playlistRequest = UUID()
     @ObservationIgnored private var homeRequest = UUID()
@@ -60,12 +68,30 @@ final class AppStore {
     var nickname: String { profile?.nickname ?? "音乐漫游者" }
     var allPlaylistCount: Int { playlists.count }
 
-    init() {
+    init(bookmarks: PlaybackBookmarkFiles = PlaybackBookmarkFiles()) {
+        self.bookmarks = bookmarks
         api = QQMusicClient(credentialData: vault.read())
         configureDemo()
         player.onSelect = { [weak self] track in
-            Task { @MainActor [weak self] in await self?.play(track) }
+            guard let self else { return }
+            let request = playbackRequest
+            let revision = sessionRevision
+            Task { @MainActor [weak self] in
+                guard let self, request == self.playbackRequest, revision == self.sessionRevision else { return }
+                await self.play(track)
+            }
         }
+        player.onPlaybackChanged = { [weak self] immediate in self?.savePlayback(immediately: immediate) }
+        player.onReload = { [weak self] track in
+            guard let self else { return }
+            let request = self.playbackRequest
+            Task { @MainActor [weak self] in
+                guard let self, request == self.playbackRequest, self.player.currentTrack?.id == track.id else { return }
+                await self.resolvePlayback(track)
+            }
+        }
+        let owner = api.credential.map { PlaybackBookmarkFiles.account($0.musicID) } ?? PlaybackBookmarkFiles.guest
+        if !ProcessInfo.processInfo.arguments.contains("--ui-testing-demo") { restorePlayback(owner: owner) }
     }
     func start() async {
 #if DEBUG
@@ -92,7 +118,12 @@ final class AppStore {
             let user = try await client.profile()
             guard restorationRequest == requestID, revision == sessionRevision, api === client else { return }
             restorationRequest = nil
-            invalidateAccountRequests()
+            let owner = PlaybackBookmarkFiles.account(user.id)
+            if playbackOwner != owner {
+                invalidateAccountRequests()
+                detachPlayback()
+                restorePlayback(owner: owner)
+            }
             let committedRevision = sessionRevision
             profile = user; isDemo = false; clearCatalog(); restoreHistory()
             await loadHome()
@@ -103,7 +134,12 @@ final class AppStore {
             restorationRequest = nil
             if case MusicError.unauthorized = error {
                 invalidateAccountRequests()
+                if let id = client.credential?.musicID {
+                    detachPlayback()
+                    bookmarks.remove(owner: PlaybackBookmarkFiles.account(id))
+                }
                 api = QQMusicClient(); vault.delete()
+                restorePlayback(owner: PlaybackBookmarkFiles.guest)
             }
             errorMessage = "未能恢复登录：\(error.localizedDescription)"
         }
@@ -133,16 +169,24 @@ final class AppStore {
         invalidateAuthentication()
         // QQDeviceIdentity persists its generated protocol identity independently.
         // Detaching the client prevents a cancelled login from installing credentials.
+        let previousID = api.credential?.musicID
+        detachPlayback()
         api = QQMusicClient()
-        if !preserveVault { vault.delete() }
-        profile = nil; isDemo = true; player.stop()
+        if !preserveVault {
+            vault.delete()
+            if let previousID { bookmarks.remove(owner: PlaybackBookmarkFiles.account(previousID)) }
+        }
+        profile = nil; isDemo = true
+        restorePlayback(owner: PlaybackBookmarkFiles.guest)
         clearCatalog(); configureDemo(); showLogin = false
         authMessage = nil; captchaURL = nil; errorMessage = nil
     }
     private func invalidateAccountRequests() {
         sessionRevision = UUID(); playbackRequest = UUID(); searchRequest = UUID()
         audioQualityRequest = UUID(); availableAudioQualities = []
-        isChangingAudioQuality = false; isResolvingPlayback = false
+        spatialInspection?.cancel()
+        restoredQualityLookup?.cancel(); restoredQualityLookup = nil
+        isChangingAudioQuality = false; isResolvingPlayback = false; isLoadingLyrics = false
         playlistRequest = UUID(); homeRequest = UUID(); pendingLikes.removeAll()
         isLoading = false
     }
@@ -221,7 +265,9 @@ final class AppStore {
             try vault.save(credentialData)
             invalidateAccountRequests()
             let committedRevision = sessionRevision
-            profile = user; isDemo = false; player.stop()
+            detachPlayback()
+            profile = user; isDemo = false
+            restorePlayback(owner: PlaybackBookmarkFiles.account(user.id))
             clearCatalog(); restoreHistory(); showLogin = false; smsRetryDate = nil; captchaURL = nil
             finishAuthentication(requestID)
             toastMessage = "欢迎回来，\(user.nickname)"
@@ -250,7 +296,9 @@ final class AppStore {
             if let data = client.exportCredential() { try vault.save(data) }
             invalidateAccountRequests()
             let committedRevision = sessionRevision
-            profile = user; isDemo = false; player.stop()
+            detachPlayback()
+            profile = user; isDemo = false
+            restorePlayback(owner: PlaybackBookmarkFiles.account(user.id))
             clearCatalog(); restoreHistory(); showLogin = false
             smsRetryDate = nil; captchaURL = nil
             finishAuthentication(requestID)
@@ -270,8 +318,11 @@ final class AppStore {
     func logout() async {
         let oldClient = api
         invalidateAccountRequests(); invalidateAuthentication()
+        detachPlayback()
+        if let id = oldClient.credential?.musicID { bookmarks.remove(owner: PlaybackBookmarkFiles.account(id)) }
         api = QQMusicClient(); vault.delete()
-        profile = nil; isDemo = true; player.stop(); clearCatalog(); configureDemo()
+        profile = nil; isDemo = true; clearCatalog(); configureDemo()
+        restorePlayback(owner: PlaybackBookmarkFiles.guest)
         authMessage = nil; captchaURL = nil; errorMessage = nil
         showLogin = false; showSettings = false; toastMessage = "已退出登录。"
         try? await oldClient.logout()
@@ -461,16 +512,33 @@ final class AppStore {
         toastMessage = liked ? "已加入我喜欢" : "已取消喜欢"
     }
     func play(_ track: Track, context: [Track] = []) async {
+        let owner = track.demoResource == nil ? api.credential.map { PlaybackBookmarkFiles.account($0.musicID) } : PlaybackBookmarkFiles.guest
+        guard let owner else { handle(MusicError.unauthorized); return }
+        if playbackOwner != owner { detachPlayback() }
+        playbackOwner = owner
+        player.prepare(track, context: context)
+        await resolvePlayback(track)
+    }
+
+    private func resolvePlayback(_ track: Track) async {
+        let local = track.demoResource != nil
         let requestID = UUID(); playbackRequest = requestID
         audioQualityRequest = UUID(); availableAudioQualities = []
+        spatialInspection?.cancel()
+        restoredQualityLookup?.cancel(); restoredQualityLookup = nil
         isChangingAudioQuality = false; isResolvingPlayback = true
-        defer { if playbackRequest == requestID { isResolvingPlayback = false } }
+        isLoadingLyrics = !local
+        defer {
+            if playbackRequest == requestID {
+                isResolvingPlayback = false
+                isLoadingLyrics = false
+            }
+        }
         let revision = sessionRevision
         let client = api
-        player.prepare(track, context: context)
         do {
             let stream: StreamResponse?
-            if isDemo {
+            if local {
                 guard let resource = track.demoResource, let local = Bundle.main.url(forResource: resource, withExtension: "wav") else {
                     throw MusicError.message("找不到体验音频，请检查 App 资源是否完整。")
                 }
@@ -491,13 +559,17 @@ final class AppStore {
             guard playbackRequest == requestID, revision == sessionRevision, api === client else { return }
             if let stream {
                 try player.load(stream: stream)
-                availableAudioQualities = stream.availableQualities ?? []
+                showQualities(for: stream, client: client)
                 if let notice = stream.qualityNotice { toastMessage = notice }
             }
             isResolvingPlayback = false
-            recentTracks.removeAll { $0.id == track.id }; recentTracks.insert(track, at: 0)
-            recentTracks = Array(recentTracks.prefix(100)); saveTracks(recentTracks, key: historyKey)
-            if isDemo { player.lyrics = DemoCatalog.lyrics }
+            let key = local ? "demoRecent" : "recent-\(client.credential?.musicID ?? "")"
+            var recent = key == historyKey ? recentTracks : loadTracks(key: key)
+            recent.removeAll { $0.id == track.id }
+            recent = [track] + recent.prefix(99)
+            saveTracks(recent, key: key)
+            if key == historyKey { recentTracks = recent }
+            if local { player.lyrics = DemoCatalog.lyrics }
             else {
                 // Lyrics failing must not stop otherwise valid audio playback.
                 if let response = try? await client.lyrics(track: track), playbackRequest == requestID,
@@ -510,11 +582,55 @@ final class AppStore {
             player.fail(error.localizedDescription); handle(error)
         }
     }
+    var isLocalPlayback: Bool { player.currentTrack.map { $0.demoResource != nil } ?? isDemo }
+
+    var qualityChoices: [AudioQuality] {
+        if !isLocalPlayback, player.currentTrack != nil { return availableAudioQualities }
+        return AudioQuality.allCases.filter { !$0.requiresInspection || $0 == preferredAudioQuality }
+    }
+
+    var selectedAudioQuality: AudioQuality? {
+        guard !isLocalPlayback, player.currentTrack != nil else { return preferredAudioQuality }
+        return player.actualQuality ?? preferredAudioQuality.fallbackOrder.first(where: availableAudioQualities.contains)
+            ?? availableAudioQualities.first
+    }
+
+    private func showQualities(for stream: StreamResponse, client: QQMusicClient) {
+        spatialInspection?.cancel()
+        availableAudioQualities = stream.availableQualities ?? []
+        guard let pending = stream.sourcesToInspect, !pending.isEmpty else { return }
+        let playbackID = playbackRequest
+        spatialInspection = Task { [weak self] in
+            await withTaskGroup(of: AudioQuality?.self) { group in
+                for (quality, urls) in pending {
+                    group.addTask {
+                        await client.playableSpatialSource(for: quality, urls: urls) != nil ? quality : nil
+                    }
+                }
+                for await result in group {
+                    guard !Task.isCancelled, let self, self.playbackRequest == playbackID,
+                          self.api === client else { return }
+                    if let result {
+                        self.availableAudioQualities = AudioQuality.allCases.filter {
+                            $0 == result || self.availableAudioQualities.contains($0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func changeAudioQuality(to quality: AudioQuality) async {
         preferredAudioQuality = quality
         UserDefaults.standard.set(quality.rawValue, forKey: "playback.audioQuality")
         // The in-flight play operation resolves the latest preference before loading.
-        guard !isDemo, !isResolvingPlayback, let track = player.currentTrack else { return }
+        guard !isLocalPlayback, !isResolvingPlayback, let track = player.currentTrack else { return }
+        // A restored track has no AVPlayer item yet. Keep its first resume on the
+        // full playback path, which refreshes authorization and also fetches lyrics.
+        if player.actualQuality == nil {
+            if restoredQualityLookup != nil { refreshRestoredQualities(for: track) }
+            return
+        }
         let requestID = UUID(); audioQualityRequest = requestID
         let playbackID = playbackRequest
         let revision = sessionRevision
@@ -526,7 +642,7 @@ final class AppStore {
             guard audioQualityRequest == requestID, playbackRequest == playbackID,
                   revision == sessionRevision, api === client, player.currentTrack?.id == track.id else { return }
             try player.replaceStream(stream)
-            availableAudioQualities = stream.availableQualities ?? []
+            showQualities(for: stream, client: client)
             if let notice = stream.qualityNotice { toastMessage = notice }
         } catch {
             guard audioQualityRequest == requestID, playbackRequest == playbackID,
@@ -545,6 +661,61 @@ final class AppStore {
         if case MusicError.unauthorized = error { showLogin = true }
         errorMessage = error.localizedDescription
     }
+    private func restorePlayback(owner: String) {
+        guard let mark = bookmarks.read(owner: owner) else {
+            widgetPublisher.clear()
+            return
+        }
+        playbackOwner = owner
+        player.prepare(mark.track, context: mark.queue, bookmark: mark)
+        if mark.track.demoResource != nil {
+            player.lyrics = DemoCatalog.lyrics
+        } else {
+            refreshRestoredQualities(for: mark.track)
+        }
+    }
+
+    private func refreshRestoredQualities(for track: Track) {
+        restoredQualityLookup?.cancel()
+        let client = api
+        let playbackID = playbackRequest
+        let preference = preferredAudioQuality
+        restoredQualityLookup = Task { [weak self] in
+            let stream = try? await client.stream(track: track, quality: preference)
+            guard !Task.isCancelled, let self, self.playbackRequest == playbackID,
+                  self.api === client, self.player.currentTrack?.id == track.id else { return }
+            self.restoredQualityLookup = nil
+            if let stream { self.showQualities(for: stream, client: client) }
+        }
+    }
+
+    private func detachPlayback() {
+        restoredQualityLookup?.cancel(); restoredQualityLookup = nil
+        spatialInspection?.cancel()
+        availableAudioQualities = []
+        savePlayback(immediately: true)
+        playbackOwner = nil
+        lastBookmarkWrite = nil
+        player.stop()
+        widgetPublisher.clear()
+    }
+
+    func savePlayback(immediately: Bool = true) {
+        guard let owner = playbackOwner else { return }
+        guard let track = player.currentTrack else {
+            bookmarks.remove(owner: owner)
+            widgetPublisher.clear()
+            playbackOwner = nil
+            return
+        }
+        widgetPublisher.update(title: track.title, artist: track.artist, position: player.position,
+                               duration: player.duration, isPlaying: player.isPlaying)
+        let now = ContinuousClock.now
+        if !immediately, let lastBookmarkWrite, now - lastBookmarkWrite < .seconds(5) { return }
+        let mark = PlaybackBookmark(owner: owner, track: track, queue: player.queue, position: player.position, duration: player.duration)
+        if (try? bookmarks.write(mark)) != nil { lastBookmarkWrite = now }
+    }
+
     private var historyKey: String { isDemo ? "demoRecent" : "recent-\(profile?.id ?? "unknown")" }
     private func restoreHistory() { recentTracks = loadTracks(key: historyKey) }
     private func persistDemoPlaylists() {

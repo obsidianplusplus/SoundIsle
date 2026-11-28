@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Synchronization
 import Testing
@@ -72,21 +73,26 @@ private final class QualityProtocol: URLProtocol, @unchecked Sendable {
 struct AudioQualityTests {
     private let track = Track(id: "test-song", title: "Example", artist: "Example", album: "Example", duration: 240)
 
-    private func client(authorized: Set<AudioQuality>, forceStandardFile: Bool = false) throws -> QQMusicClient {
+    private func client(authorized: Set<AudioQuality>, decodable: Set<AudioQuality> = [], forceStandardFile: Bool = false) throws -> QQMusicClient {
         QualityProtocol.state.withLock { $0 = .init(authorized: authorized, forceStandardFile: forceStandardFile) }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [QualityProtocol.self]
         let credential = QQCredential(musicID: "12345", musicKey: "test-only", encryptUIN: "test-uin", loginType: 2, rawResponse: Data())
-        return QQMusicClient(credentialData: try JSONEncoder().encode(credential), session: URLSession(configuration: configuration))
+        return QQMusicClient(credentialData: try JSONEncoder().encode(credential), session: URLSession(configuration: configuration),
+                             inspectAudioTrack: { quality, _ in decodable.contains(quality) })
     }
 
     @Test func requestsUpstreamOrdinaryFormatsAndUsesMediaMID() async throws {
         let response = try await client(authorized: Set(AudioQuality.allCases)).stream(track: track, quality: .master)
         let snapshot = QualityProtocol.state.withLock { $0 }
-        #expect(snapshot.filenames == ["C400test-media.m4a", "M500test-media.mp3", "M800test-media.mp3", "F000test-media.flac", "Q000test-media.flac", "AI00test-media.flac"])
-        #expect(snapshot.songMIDs == Array(repeating: "test-song", count: 6))
+        #expect(snapshot.filenames == ["C200test-media.m4a", "C400test-media.m4a", "M500test-media.mp3",
+                                       "C600test-media.m4a", "M800test-media.mp3", "F000test-media.flac",
+                                       "Q000test-media.flac", "AI00test-media.flac", "Q001test-media.flac",
+                                       "Q003test-media.ogg", "D004test-media.mp4", "DT03test-media.mp4"])
+        #expect(snapshot.songMIDs == Array(repeating: "test-song", count: 12))
         #expect(response.resolvedQuality == .master)
-        #expect(response.availableQualities == AudioQuality.allCases)
+        #expect(response.availableQualities == AudioQuality.allCases.filter { !$0.requiresInspection })
+        #expect(Set(response.sourcesToInspect?.map(\.key) ?? []) == [.surround51, .surround71, .dolbyAtmos, .dtsX])
         #expect(response.url.path == "/AI00test-media.flac")
         #expect(response.qualityNotice == nil)
     }
@@ -132,6 +138,53 @@ struct AudioQualityTests {
         #expect(response.quality == AudioQuality.standard.streamLabel)
     }
 
+    @Test func preferredSpatialTrackRequiresSystemDecoder() async throws {
+        let client = try client(authorized: [.high, .dolbyAtmos, .dtsX], decodable: [.dolbyAtmos])
+        let dolby = try await client.stream(track: track, quality: .dolbyAtmos)
+        #expect(dolby.resolvedQuality == .dolbyAtmos)
+        #expect(dolby.availableQualities == [.high, .dolbyAtmos])
+        let dts = try await client.stream(track: track, quality: .dtsX)
+        #expect(dts.resolvedQuality == .high)
+        #expect(dts.availableQualities == [.high])
+        #expect(dts.sourcesToInspect?[.dtsX] == nil)
+        let dolbyURLs = try #require(dts.sourcesToInspect?[.dolbyAtmos])
+        #expect(await client.playableSpatialSource(for: .dolbyAtmos, urls: dolbyURLs) != nil)
+    }
+
+    @Test func spatialOnlySongCanStartWhenFormatIsPlayable() async throws {
+        let client = try client(authorized: [.surround51], decodable: [.surround51])
+        let response = try await client.stream(track: track)
+        #expect(response.resolvedQuality == .surround51)
+        #expect(response.availableQualities == [.surround51])
+    }
+
+    @Test func stereoFallbackCodecDoesNotMatchSpatialLabel() async throws {
+        #expect(!AudioQuality.dtsX.matchesSpatialTrack(codec: "aac ", channels: 2))
+        #expect(!AudioQuality.dolbyAtmos.matchesSpatialTrack(codec: "aac ", channels: 2))
+        #expect(!AudioQuality.surround51.matchesSpatialTrack(codec: "flac", channels: 2))
+        #expect(AudioQuality.surround51.matchesSpatialTrack(codec: "flac", channels: 6))
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let wav = root.appendingPathComponent("App/Resources/Tide.wav")
+        #expect(try await !QQMusicClient.inspectSpatialTrack(.dtsX, url: wav))
+    }
+
+    @Test func nativeMultichannelFLACIsRecognized() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".flac")
+        defer { try? FileManager.default.removeItem(at: file) }
+        do {
+            let output = try AVAudioFile(forWriting: file, settings: [
+                AVFormatIDKey: kAudioFormatFLAC, AVNumberOfChannelsKey: 6, AVSampleRateKey: 48_000
+            ])
+            let silence = try #require(AVAudioPCMBuffer(pcmFormat: output.processingFormat, frameCapacity: 48000))
+            silence.frameLength = silence.frameCapacity
+            try output.write(from: silence)
+            output.close()
+        }
+        #expect(try await QQMusicClient.inspectSpatialTrack(.surround51, url: file))
+        #expect(try await !QQMusicClient.inspectSpatialTrack(.dolbyAtmos, url: file))
+    }
+
     @Test func deniedFilesRemainUnavailable() async throws {
         do {
             _ = try await client(authorized: []).stream(track: track, quality: .lossless)
@@ -143,7 +196,7 @@ struct AudioQualityTests {
         #expect(AudioQuality.lossless.filename(songMID: "song-mid", mediaMID: "") == "F000song-midsong-mid.flac")
         #expect(AudioQuality(filename: "RS02sample.mp3") == nil)
         #expect(AudioQuality(filename: "F0M0sample.mflac") == nil)
-        #expect(AudioQuality(filename: "Q001sample.flac") == nil)
-        #expect(AudioQuality(filename: "D004sample.mp4") == nil)
+        #expect(AudioQuality(filename: "D0M4sample.mmp4") == nil)
+        #expect(AudioQuality(filename: "DTM3sample.mmp4") == nil)
     }
 }

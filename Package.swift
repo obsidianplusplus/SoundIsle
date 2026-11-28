@@ -9,7 +9,7 @@ let package = Package(
         .target(
             name: "SoundIsleCore",
             path: "App/Core",
-            exclude: ["AppStore.swift", "PlayerController.swift", "CredentialVault.swift", "RuntimeDiagnostics.swift"],
+            exclude: ["AppStore.swift", "PlayerController.swift", "PlaybackBookmark.swift", "CredentialVault.swift", "RuntimeDiagnostics.swift"],
             sources: ["Models.swift", "DemoCatalog.swift", "QQDeviceIdentity.swift", "QQRequestSigner.swift", "QQWebPolicy.swift", "QQMusicClient.swift"],
             swiftSettings: [.enableUpcomingFeature("NonisolatedNonsendingByDefault")]
         ),
