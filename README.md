@@ -4,7 +4,7 @@
 
 在空间中浏览音乐、管理歌单、查看同步歌词。声屿采用 SwiftUI 界面与系统媒体控制，直接连接 QQ 音乐服务，无需部署额外服务器。
 
-[下载源码](https://github.com/obsidianplusplus/SoundIsle/releases) · [快速开始](https://github.com/obsidianplusplus/SoundIsle/wiki/Getting-Started) · [使用手册](https://github.com/obsidianplusplus/SoundIsle/wiki) · [常见问题](https://github.com/obsidianplusplus/SoundIsle/wiki/FAQ)
+[下载最新版本](https://github.com/obsidianplusplus/SoundIsle/releases/latest) · [快速开始](https://github.com/obsidianplusplus/SoundIsle/wiki/Getting-Started) · [使用手册](https://github.com/obsidianplusplus/SoundIsle/wiki) · [常见问题](https://github.com/obsidianplusplus/SoundIsle/wiki/FAQ)
 
 ![声屿发现页面](Docs/Screenshots/Discover.png)
 
@@ -17,7 +17,7 @@
 - **音质选择**：按当前歌曲显示账号可用的音源，包括 AAC、MP3、FLAC，以及设备能够解码的多声道、杜比和 DTS 音源。
 - **同步歌词**：当前行放大，颜色随演唱进度渐变。可自定义其他歌词、唱到的部分与当前句待唱文字的颜色。
 - **个性外观**：八种主题颜色，账号头像与本机外观偏好保存。
-- **空间小组件**：用黑胶唱片、随身听或精听面板控制播放，也可以把歌词、曲名牌、专辑封面或歌曲海报放在墙上。
+- **空间小组件**：10 款样式都显示歌手。用黑胶唱片、随身听或精听面板控制播放，也可以把大幅歌词、曲名牌、专辑封面或歌曲海报放在墙上。
 - **手机号登录**：短信验证码登录、腾讯官方安全验证页面和本机登录状态保存。
 - **离线体验**：无需登录即可试听随附的三首原创器乐，浏览界面并体验本机歌单。
 

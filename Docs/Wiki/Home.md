@@ -2,7 +2,7 @@
 
 声屿 SoundIsle 是面向 Apple Vision Pro 的原生 QQ 音乐第三方客户端。在空间中发现歌曲、管理自己的音乐库，并通过播放器与同步歌词聆听音乐。
 
-当前版本：**1.0.0**。
+当前版本为 **1.1.0**。可查看[更新日志](../../CHANGELOG.md)或[下载最新版](https://github.com/obsidianplusplus/SoundIsle/releases/latest)。
 
 ## 开始使用
 
