@@ -356,6 +356,9 @@ private struct AudioQualityMenu: View {
                 } else if store.qualityChoices.contains(where: \.requiresInspection) {
                     Text("空间音源的实际输出由系统和当前音频设备决定")
                 }
+                if store.canInspectSpatialQualities {
+                    Button("识别更多空间音质") { store.inspectSpatialQualities() }
+                }
             }
         } label: {
             HStack(spacing: compact ? 4 : 6) {

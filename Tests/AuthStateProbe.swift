@@ -40,6 +40,7 @@ struct ProbeCredential { var musicID: String }
     fileprivate static var homeHook: (() async throws -> HomeResponse)?
     fileprivate static var streamHook: ((AudioQuality) async throws -> StreamResponse)?
     fileprivate static var streamRequests = 0
+    fileprivate static var spatialRequests = 0
     private(set) var credential: ProbeCredential?
 
     init(credentialData: Data? = nil) {
@@ -90,7 +91,10 @@ struct ProbeCredential { var musicID: String }
     func addToPlaylist(track: Track, playlist: MusicPlaylist) async throws {}
     func removeFromPlaylist(track: Track, playlist: MusicPlaylist) async throws {}
     func setLike(track: Track, liked: Bool) async throws {}
-    func playableSpatialSource(for quality: AudioQuality, urls: [URL]) async -> URL? { nil }
+    func playableSpatialSource(for quality: AudioQuality, urls: [URL]) async -> URL? {
+        Self.spatialRequests += 1
+        return urls.first
+    }
     func stream(track: Track, quality: AudioQuality = .standard) async throws -> StreamResponse {
         Self.streamRequests += 1
         if let hook = Self.streamHook { return try await hook(quality) }
@@ -157,6 +161,7 @@ struct ProbeCredential { var musicID: String }
         QQMusicClient.playlistsHook = nil
         QQMusicClient.streamHook = nil
         QQMusicClient.streamRequests = 0
+        QQMusicClient.spatialRequests = 0
     }
 
     @MainActor private static func checkCatalogPaging(bookmarks: PlaybackBookmarkFiles) async {
@@ -345,5 +350,38 @@ struct ProbeCredential { var musicID: String }
         precondition(bookmarks.read(owner: owner) == nil && offline.player.currentTrack == nil)
         print("PASS: offline playback restore, account isolation and logout cleanup")
         await checkCatalogPaging(bookmarks: bookmarks)
+        await checkSpatialInspection(bookmarks: bookmarks)
+    }
+
+    @MainActor private static func checkSpatialInspection(bookmarks: PlaybackBookmarkFiles) async {
+        resetFixtures()
+        CredentialVault.saved = Data("spatial-listener".utf8)
+        let store = AppStore(bookmarks: bookmarks)
+        let track = Track(id: "spatial-song", title: "Song", artist: "Artist", album: "Album", duration: 180)
+        let url = URL(string: "https://qq.com/offline-fixture")!
+        QQMusicClient.streamHook = { _ in
+            StreamResponse(url: url, quality: "Example", resolvedQuality: .standard, availableQualities: [.standard],
+                           sourcesToInspect: [.dolbyAtmos: [url]])
+        }
+        for startsPlaying in [true, false] {
+            store.player.isPlaying = false
+            let requests = QQMusicClient.spatialRequests
+            await store.play(track)
+            precondition(store.canInspectSpatialQualities && QQMusicClient.spatialRequests == requests)
+            precondition(store.qualityChoices == [.standard])
+            if startsPlaying {
+                store.player.isPlaying = true
+                store.player.onPlaybackChanged?(true)
+            } else {
+                store.inspectSpatialQualities()
+            }
+            let deadline = ContinuousClock.now + .seconds(3)
+            while !store.qualityChoices.contains(.dolbyAtmos) {
+                precondition(ContinuousClock.now < deadline)
+                await Task.yield()
+            }
+            precondition(QQMusicClient.spatialRequests == requests + 1 && !store.canInspectSpatialQualities)
+        }
+        print("PASS: spatial formats are checked after playback starts or on an explicit request")
     }
 }

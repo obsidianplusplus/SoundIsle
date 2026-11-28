@@ -34,6 +34,28 @@ struct PlaybackEntry: TimelineEntry {
     }
 }
 
+struct WidgetArtistCredit: View {
+    let artist: String
+    var font: Font = .caption
+    var lines = 1
+
+    var body: some View {
+        Text(verbatim: artist)
+            .font(font)
+            .foregroundStyle(.secondary)
+            .lineLimit(lines)
+            .minimumScaleFactor(0.8)
+            .privacySensitive()
+    }
+}
+
+extension WidgetPlaybackSnapshot {
+    var artistCredit: String? {
+        let trimmed = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
 struct PlaybackProvider: TimelineProvider {
     var includesLyrics = false
     var includesArtwork = false
@@ -169,8 +191,11 @@ private struct RecordFace: View {
             Text(entry.track?.title ?? "还没有播放记录")
                 .font((family != .systemSmall ? Font.title2 : .headline).weight(.semibold))
                 .lineLimit(family != .systemSmall ? 2 : 1)
-            Text(entry.track?.artist ?? "打开声屿，选一首歌")
-                .font(.caption).lineLimit(1)
+            if let artist = entry.track?.artistCredit {
+                WidgetArtistCredit(artist: artist, font: family.hasPosterSpace ? .headline : .caption)
+            } else if entry.track == nil {
+                Text("打开声屿，选一首歌").font(.caption).lineLimit(1)
+            }
         }
         .privacySensitive(entry.track != nil)
     }
@@ -196,8 +221,11 @@ private struct ListeningPositionFace: View {
             Text(entry.track?.title ?? "还没有播放记录")
                 .font((family.hasPosterSpace ? Font.largeTitle : (family == .systemMedium ? .title2 : .headline)).weight(.bold)).lineLimit(1)
                 .privacySensitive(entry.track != nil)
-            Text(entry.track?.artist ?? "打开声屿，选一首歌")
-                .font(.caption).lineLimit(1).privacySensitive(entry.track != nil)
+            if let artist = entry.track?.artistCredit {
+                WidgetArtistCredit(artist: artist, font: family.hasPosterSpace ? .headline : .caption)
+            } else if entry.track == nil {
+                Text("打开声屿，选一首歌").font(.caption).lineLimit(1)
+            }
             if let track = entry.track, track.duration > 0 {
                 Spacer(minLength: 2)
                 clock(track)

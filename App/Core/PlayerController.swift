@@ -23,6 +23,7 @@ final class PlayerController {
     }
 
     var wantsPlayback: Bool { playbackRequested && !isInterrupted }
+    var isPreparingSeekIndex: Bool { buildsSeekIndex && pendingResumePosition != nil }
 
     /// The active lyric can sample the media clock between ordinary progress updates.
     var lyricPlaybackPosition: Double {
@@ -52,6 +53,9 @@ final class PlayerController {
     @ObservationIgnored private var failureObserver: NSObjectProtocol?
     @ObservationIgnored private var sourceURLs: [URL] = []
     @ObservationIgnored private var sourceIndex = 0
+    @ObservationIgnored private var lastWorkingMediaHost: String?
+    @ObservationIgnored private var usesPreciseTiming = false
+    @ObservationIgnored private var buildsSeekIndex = false
     @ObservationIgnored private var sourceGeneration = UUID()
     @ObservationIgnored private var sourceWatchdog: Task<Void, Never>?
     @ObservationIgnored private var isResolvingSource = false
@@ -96,7 +100,7 @@ final class PlayerController {
                 guard let self, self.engine.currentItem != nil else { return }
                 let seconds = self.engine.currentTime().seconds
                 self.position = self.pendingResumePosition ?? (seconds.isFinite ? max(0, seconds) : 0)
-                if let value = self.engine.currentItem?.duration.seconds, value.isFinite, value > 0 { self.duration = value }
+                self.updateMediaDuration()
                 self.updateNowPlaying(periodic: true)
                 self.onPlaybackChanged?(false)
             }
@@ -109,7 +113,12 @@ final class PlayerController {
                 self.onPlaybackChanged?(true)
                 self.updateNowPlaying()
                 self.recordPlaybackEvent("time-control")
-                if self.isPlaying { self.sourceWatchdog?.cancel() }
+                if self.isPlaying {
+                    self.sourceWatchdog?.cancel()
+                    if self.sourceURLs.indices.contains(self.sourceIndex), let host = self.sourceURLs[self.sourceIndex].host {
+                        self.lastWorkingMediaHost = host
+                    }
+                }
                 else if self.playbackRequested, !self.isInterrupted, self.engine.timeControlStatus == .waitingToPlayAtSpecifiedRate,
                         let item = self.engine.currentItem {
                     self.startSourceWatchdog(generation: self.sourceGeneration, item: ObjectIdentifier(item))
@@ -226,7 +235,8 @@ final class PlayerController {
         qualityLabel = urls.first?.isFileURL == true ? "本机音频" : "在线音频"
     }
     func load(stream: StreamResponse) throws {
-        try configureSources(stream.urls ?? [stream.url], resumeAt: position)
+        try configureSources(stream.urls ?? [stream.url], resumeAt: position,
+                             keepPrimary: stream.resolvedQuality?.requiresInspection == true)
         actualQuality = stream.resolvedQuality
         qualityLabel = stream.quality
     }
@@ -237,13 +247,21 @@ final class PlayerController {
         let mediaTime = engine.currentItem?.currentTime().seconds
         let current = mediaTime.flatMap { $0.isFinite ? max(0, $0) : nil } ?? position
         let resumeAt = pendingResumePosition ?? current
-        try configureSources(stream.urls ?? [stream.url], resumeAt: resumeAt)
+        try configureSources(stream.urls ?? [stream.url], resumeAt: resumeAt,
+                             keepPrimary: stream.resolvedQuality?.requiresInspection == true)
         actualQuality = stream.resolvedQuality
         qualityLabel = stream.quality
     }
-    private func configureSources(_ urls: [URL], resumeAt: Double) throws {
+    private func configureSources(_ urls: [URL], resumeAt: Double, keepPrimary: Bool = false) throws {
         var seen: Set<URL> = []
-        let candidates = Array(urls.filter { ($0.isFileURL || $0.scheme == "https") && seen.insert($0).inserted }.prefix(8))
+        var candidates = urls.filter { ($0.isFileURL || $0.scheme == "https") && seen.insert($0).inserted }
+        // Consecutive songs often share the same CDN. Keep using a host which
+        // just played on this connection when the service offers it again.
+        if !keepPrimary, let lastWorkingMediaHost,
+           let index = candidates.firstIndex(where: { $0.host == lastWorkingMediaHost }), index > 0 {
+            candidates.insert(candidates.remove(at: index), at: 0)
+        }
+        candidates = Array(candidates.prefix(8))
         guard let first = candidates.first else { throw MusicError.message("QQ 音乐未返回有效的安全音源。") }
         let session = AVAudioSession.sharedInstance()
         // Let music coexist with audio from other windows and immersive apps.
@@ -258,8 +276,12 @@ final class PlayerController {
         sourceGeneration = UUID(); sourceWatchdog?.cancel()
         let generation = sourceGeneration
         errorMessage = nil; isLoading = playbackRequested
-        // VBR audio can otherwise estimate timestamps from byte positions.
-        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        // MP4 containers already carry sample timing. Progressive formats can
+        // scan the entire track for an index, so defer that until a nonzero seek.
+        let hasTimingTable = ["m4a", "mp4", "mov"].contains(url.pathExtension.lowercased())
+        buildsSeekIndex = !url.isFileURL && !hasTimingTable && resumeAt > 0
+        usesPreciseTiming = url.isFileURL || hasTimingTable || buildsSeekIndex
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: usesPreciseTiming])
         let item = AVPlayerItem(asset: asset)
         seekingTo = nil
         itemObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
@@ -268,14 +290,19 @@ final class PlayerController {
             Task { @MainActor [weak self] in
                 guard let self, generation == self.sourceGeneration,
                       let current = self.engine.currentItem, ObjectIdentifier(current) == identifier else { return }
-                if failed { self.advanceSource(failedItem: identifier) }
-                else { self.performPendingSeek(generation: generation, item: current) }
+                if failed {
+                    self.advanceSource(failedItem: identifier)
+                } else {
+                    self.updateMediaDuration()
+                    self.performPendingSeek(generation: generation, item: current)
+                }
             }
         }
         // A running AVPlayer keeps its rate when replacing the item. Pause
         // until the preserved seek finishes to avoid a burst from the start.
         engine.pause()
         engine.replaceCurrentItem(with: item)
+        updateLyricBoundaries()
         recordPlaybackEvent("source-installed")
         if resumeAt > 0 {
             seekBeforePlayback(to: resumeAt, generation: generation, item: item)
@@ -284,6 +311,14 @@ final class PlayerController {
             playInstalledSource(generation: generation, item: item)
         }
         updateNowPlaying()
+    }
+
+    private func updateMediaDuration() {
+        // An unindexed VBR stream can report an estimate based on the first
+        // frames. Keep the catalogue's duration until the precise item is ready.
+        guard usesPreciseTiming || duration <= 0,
+              let value = engine.currentItem?.duration.seconds, value.isFinite, value > 0 else { return }
+        duration = value
     }
     private func seekBeforePlayback(to target: Double, generation: UUID, item: AVPlayerItem) {
         pendingResumePosition = target
@@ -337,8 +372,9 @@ final class PlayerController {
     }
     private func startSourceWatchdog(generation: UUID, item: ObjectIdentifier) {
         sourceWatchdog?.cancel()
+        let timeout: Duration = isPreparingSeekIndex ? .seconds(30) : .seconds(12)
         sourceWatchdog = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .seconds(12)) } catch { return }
+            do { try await Task.sleep(for: timeout) } catch { return }
             guard let self, !Task.isCancelled, generation == self.sourceGeneration,
                   self.playbackRequested, !self.isInterrupted, !self.isPlaying else { return }
             self.recordPlaybackEvent("source-timeout")
@@ -395,7 +431,11 @@ final class PlayerController {
         }
         do {
             try AVAudioSession.sharedInstance().setActive(true); isInterrupted = false
-            if pendingResumePosition != nil { isLoading = true; return nil }
+            if pendingResumePosition != nil, let item = engine.currentItem {
+                isLoading = true
+                startSourceWatchdog(generation: sourceGeneration, item: ObjectIdentifier(item))
+                return nil
+            }
             engine.play()
             if let item = engine.currentItem { startSourceWatchdog(generation: sourceGeneration, item: ObjectIdentifier(item)) }
         }
@@ -421,10 +461,15 @@ final class PlayerController {
     func seek(to seconds: Double) {
         guard seconds.isFinite, currentTrack != nil else { return }
         let mediaDuration = engine.currentItem?.duration.seconds
-        let limit = mediaDuration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? duration
+        let limit = usesPreciseTiming
+            ? mediaDuration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? duration : duration
         let target = limit > 0 ? min(max(0, seconds), limit) : max(0, seconds)
         if let item = engine.currentItem, !isResolvingSource {
-            seekBeforePlayback(to: target, generation: sourceGeneration, item: item)
+            if target > 0, !usesPreciseTiming, sourceURLs.indices.contains(sourceIndex) {
+                installSource(sourceURLs[sourceIndex], resumeAt: target)
+            } else {
+                seekBeforePlayback(to: target, generation: sourceGeneration, item: item)
+            }
         } else {
             // A restored or still loading track has no media clock yet.
             position = target

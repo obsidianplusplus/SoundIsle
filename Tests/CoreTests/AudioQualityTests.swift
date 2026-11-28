@@ -10,6 +10,10 @@ private final class QualityProtocol: URLProtocol, @unchecked Sendable {
         var forceStandardFile = false
         var filenames: [String] = []
         var songMIDs: [String] = []
+        var advertisedHosts: [String] = []
+        var absoluteSource: String?
+        var stallRouting = false
+        var routingRequests = 0
     }
     static let state = Mutex(State())
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -38,9 +42,16 @@ private final class QualityProtocol: URLProtocol, @unchecked Sendable {
                     let allowed = AudioQuality(filename: filename).map { snapshot.authorized.contains($0) } ?? false
                     let actualFile = snapshot.forceStandardFile ? "M500test-media.mp3" : filename
                     return ["filename": filename, "result": allowed ? 0 : 104003,
-                            "purl": allowed ? actualFile + "?vkey=test-only" : ""]
+                            "purl": allowed ? (snapshot.absoluteSource ?? "") + actualFile + "?vkey=test-only" : ""]
                 }]
-            case "GetCdnDispatch": data = ["sip": ["https://aqqmusic.tc.qq.com/"]]
+                data["sip"] = snapshot.advertisedHosts
+            case "GetCdnDispatch":
+                let stalls = Self.state.withLock {
+                    $0.routingRequests += 1
+                    return $0.stallRouting
+                }
+                if stalls { return }
+                data = ["sip": ["https://aqqmusic.tc.qq.com/"], "cacheTime": 30]
             default: break
             }
             envelope = ["code": 0, "req_0": ["code": 0, "data": data]]
@@ -95,6 +106,58 @@ struct AudioQualityTests {
         #expect(Set(response.sourcesToInspect?.map(\.key) ?? []) == [.surround51, .surround71, .dolbyAtmos, .dtsX])
         #expect(response.url.path == "/AI00test-media.flac")
         #expect(response.qualityNotice == nil)
+    }
+
+    @Test func authorizationRoutingSkipsSupplementaryDispatch() async throws {
+        let client = try client(authorized: [.standard])
+        QualityProtocol.state.withLock {
+            $0.advertisedHosts = ["https://aqqmusic.tc.qq.com/audio/"]
+            $0.stallRouting = true
+        }
+        let response = try await client.stream(track: track)
+        #expect(response.url.absoluteString == "https://aqqmusic.tc.qq.com/audio/M500test-media.mp3?vkey=test-only")
+        #expect(QualityProtocol.state.withLock { $0.routingRequests } == 0)
+    }
+
+    @Test func directAuthorizedMediaURLDoesNotWaitForRouting() async throws {
+        let client = try client(authorized: [.standard])
+        QualityProtocol.state.withLock {
+            $0.absoluteSource = "https://amobile.music.tc.qq.com/selected/"
+            $0.stallRouting = true
+        }
+        let response = try await client.stream(track: track)
+        #expect(response.url.absoluteString == "https://amobile.music.tc.qq.com/selected/M500test-media.mp3?vkey=test-only")
+        #expect(QualityProtocol.state.withLock { $0.routingRequests } == 0)
+    }
+
+    @Test func stalledRoutingFallsBackToTheAuthorizedPath() async throws {
+        let client = try client(authorized: [.standard])
+        QualityProtocol.state.withLock {
+            $0.stallRouting = true
+            $0.advertisedHosts = ["https://outside.example/"]
+        }
+        let clock = ContinuousClock()
+        let start = clock.now
+        let response = try await client.stream(track: track)
+        #expect(clock.now - start < .seconds(6))
+        #expect(QualityProtocol.state.withLock { $0.routingRequests } == 1)
+        #expect(response.url.absoluteString == "https://isure.stream.qqmusic.qq.com/M500test-media.mp3?vkey=test-only")
+    }
+
+    @Test func reusesRoutesAcrossSongsAndClearsThemWhenCredentialsChange() async throws {
+        let client = try client(authorized: [.standard])
+        _ = try await client.stream(track: track)
+        let second = Track(id: "second-song", title: "Second", artist: "Example", album: "Example", duration: 180)
+        let response = try await client.stream(track: second)
+        #expect(response.url.host == "aqqmusic.tc.qq.com")
+        let request = QualityProtocol.state.withLock { $0 }
+        #expect(request.routingRequests == 1)
+        #expect(request.songMIDs == Array(repeating: second.id, count: AudioQuality.allCases.count))
+
+        let credential = QQCredential(musicID: "45678", musicKey: "fixture-new", encryptUIN: "fixture", loginType: 2, rawResponse: Data())
+        try client.restoreCredential(JSONEncoder().encode(credential))
+        _ = try await client.stream(track: track)
+        #expect(QualityProtocol.state.withLock { $0.routingRequests } == 2)
     }
 
     @Test func deniedLosslessFallsBackToAuthorizedHighFile() async throws {

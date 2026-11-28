@@ -113,8 +113,11 @@ final class AppStore {
     @ObservationIgnored private var playbackOwner: String?
     @ObservationIgnored private var lastBookmarkWrite: ContinuousClock.Instant?
     @ObservationIgnored private var playbackRequest = UUID()
+    @ObservationIgnored private var playbackResolution: Task<Void, Never>?
     @ObservationIgnored private var audioQualityRequest = UUID()
     @ObservationIgnored private var spatialInspection: Task<Void, Never>?
+    private var pendingSpatialSources: [AudioQuality: [URL]] = [:]
+    var canInspectSpatialQualities: Bool { !pendingSpatialSources.isEmpty }
     @ObservationIgnored private var homeRequest = UUID()
     @ObservationIgnored private var sessionRevision = UUID()
     @ObservationIgnored private var authRequest: UUID?
@@ -134,7 +137,11 @@ final class AppStore {
         api = QQMusicClient(credentialData: vault.read())
         configureDemo()
         player.onSelect = { [weak self] track in self?.selectTrack(track, context: []) }
-        player.onPlaybackChanged = { [weak self] immediate in self?.savePlayback(immediately: immediate) }
+        player.onPlaybackChanged = { [weak self] immediate in
+            guard let self else { return }
+            if player.isPlaying { inspectSpatialQualities() }
+            savePlayback(immediately: immediate)
+        }
         player.onReload = { [weak self] track in self?.resolveSelectedTrack(track) }
         let owner = api.credential.map { PlaybackBookmarkFiles.account($0.musicID) } ?? PlaybackBookmarkFiles.guest
         if !ProcessInfo.processInfo.arguments.contains("--ui-testing-demo") { restorePlayback(owner: owner) }
@@ -228,10 +235,11 @@ final class AppStore {
     }
     private func invalidateAccountRequests() {
         lyricRequest?.cancel(); lyricRequest = nil
+        playbackResolution?.cancel(); playbackResolution = nil
         sessionRevision = UUID(); playbackRequest = UUID()
         libraryPaging = .init(); likesPaging = .init(); playlistPaging = .init(); searchPaging = .init()
         audioQualityRequest = UUID(); availableAudioQualities = []
-        spatialInspection?.cancel()
+        resetSpatialQualityInspection()
         restoredQualityLookup?.cancel(); restoredQualityLookup = nil
         pendingAudioQuality = nil; isResolvingPlayback = false; isLoadingLyrics = false
         homeRequest = UUID(); pendingLikes.removeAll()
@@ -616,17 +624,20 @@ final class AppStore {
 
     private func resolveSelectedTrack(_ track: Track) -> Task<Void, Never> {
         let selection = playbackRequest
-        return Task { @MainActor [weak self] in
+        playbackResolution?.cancel()
+        let resolution = Task { @MainActor [weak self] in
             guard let self, selection == playbackRequest, player.currentTrack?.id == track.id else { return }
             await resolvePlayback(track)
         }
+        playbackResolution = resolution
+        return resolution
     }
 
     private func resolvePlayback(_ track: Track) async {
         let local = track.demoResource != nil
         let requestID = UUID(); playbackRequest = requestID
         audioQualityRequest = UUID(); availableAudioQualities = []
-        spatialInspection?.cancel()
+        resetSpatialQualityInspection()
         restoredQualityLookup?.cancel(); restoredQualityLookup = nil
         pendingAudioQuality = nil; isResolvingPlayback = true
         lyricRequest?.cancel(); lyricRequest = nil
@@ -657,7 +668,7 @@ final class AppStore {
             guard playbackRequest == requestID, revision == sessionRevision, api === client else { return }
             if let stream {
                 try player.load(stream: stream)
-                showQualities(for: stream, client: client)
+                showQualities(for: stream)
                 if let notice = stream.qualityNotice { toastMessage = notice }
             }
             isResolvingPlayback = false
@@ -705,11 +716,25 @@ final class AppStore {
             ?? availableAudioQualities.first
     }
 
-    private func showQualities(for stream: StreamResponse, client: QQMusicClient) {
+    private func resetSpatialQualityInspection() {
         spatialInspection?.cancel()
+        spatialInspection = nil
+        pendingSpatialSources = [:]
+    }
+
+    private func showQualities(for stream: StreamResponse) {
+        resetSpatialQualityInspection()
         availableAudioQualities = stream.availableQualities ?? []
-        guard let pending = stream.sourcesToInspect, !pending.isEmpty else { return }
+        pendingSpatialSources = stream.sourcesToInspect ?? [:]
+        if player.isPlaying { inspectSpatialQualities() }
+    }
+
+    func inspectSpatialQualities() {
+        guard !pendingSpatialSources.isEmpty else { return }
+        let pending = pendingSpatialSources
+        pendingSpatialSources = [:]
         let playbackID = playbackRequest
+        let client = api
         spatialInspection = Task { [weak self] in
             await withTaskGroup(of: AudioQuality?.self) { group in
                 for (quality, urls) in pending {
@@ -769,7 +794,7 @@ final class AppStore {
                   revision == sessionRevision, api === client, player.currentTrack?.id == track.id else { return }
             if stream.resolvedQuality != player.actualQuality { try player.replaceStream(stream) }
             trackAudioQuality = quality
-            showQualities(for: stream, client: client)
+            showQualities(for: stream)
             if let notice = stream.qualityNotice { toastMessage = notice }
         } catch {
             guard audioQualityRequest == requestID, playbackRequest == playbackID,
@@ -814,15 +839,16 @@ final class AppStore {
             guard !Task.isCancelled, let self, self.playbackRequest == playbackID,
                   self.api === client, self.player.currentTrack?.id == track.id else { return }
             self.restoredQualityLookup = nil
-            if let stream { self.showQualities(for: stream, client: client) }
+            if let stream { self.showQualities(for: stream) }
         }
     }
 
     private func detachPlayback() {
         lyricRequest?.cancel(); lyricRequest = nil
+        playbackResolution?.cancel(); playbackResolution = nil
         isLoadingLyrics = false
         restoredQualityLookup?.cancel(); restoredQualityLookup = nil
-        spatialInspection?.cancel()
+        resetSpatialQualityInspection()
         availableAudioQualities = []
         savePlayback(immediately: true)
         playbackOwner = nil

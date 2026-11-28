@@ -9,7 +9,7 @@ struct CassetteWidget: Widget {
             CassetteFace(entry: entry)
         }
         .configurationDisplayName("随身听")
-        .description("在磁带上查看曲名，用面板按钮播放、暂停或切歌。")
+        .description("在磁带上查看曲名和歌手，用面板按钮播放、暂停或切歌。")
         .supportedFamilies(families)
         .supportedMountingStyles([.elevated, .recessed])
     }
@@ -21,7 +21,7 @@ private struct CassetteFace: View {
     @Environment(\.widgetRenderingMode) private var mode
 
     var body: some View {
-        VStack(spacing: family.hasPosterSpace ? 16 : 6) {
+        VStack(spacing: family.hasPosterSpace ? 16 : (family == .systemSmall ? 4 : 6)) {
             HStack(spacing: 9) {
                 ForEach(0..<2) { i in
                     if i == 1 { Spacer(minLength: 4) }
@@ -33,7 +33,7 @@ private struct CassetteFace: View {
                 }
             }
             .padding(.horizontal, family == .systemMedium ? 30 : 12)
-            .padding(.vertical, 4)
+            .padding(.vertical, family == .systemSmall ? 3 : 4)
             .frame(maxWidth: .infinity)
             .foregroundStyle(Color.white.opacity(0.85))
             .background(.black.opacity(0.4), in: Capsule())
@@ -42,8 +42,10 @@ private struct CassetteFace: View {
             VStack(spacing: 2) {
                 Text(entry.track?.title ?? "还没有播放记录")
                     .font((family.hasPosterSpace ? Font.title : .headline).weight(.semibold)).lineLimit(family.hasPosterSpace ? 2 : 1)
-                if family != .systemSmall || entry.track == nil {
-                    Text(entry.track?.artist ?? "打开声屿，选一首歌").font(.caption).lineLimit(1)
+                if let artist = entry.track?.artistCredit {
+                    WidgetArtistCredit(artist: artist, font: family.hasPosterSpace ? .headline : .caption)
+                } else if entry.track == nil {
+                    Text("打开声屿，选一首歌").font(.caption).lineLimit(1)
                 }
             }
             .privacySensitive(entry.track != nil)
@@ -70,7 +72,7 @@ struct PracticeWidget: Widget {
             PracticeFace(entry: entry)
         }
         .configurationDisplayName("精听面板")
-        .description("显示听到的位置，轻点向前或向后跳转十五秒。")
+        .description("查看歌手与播放位置，轻点向前或向后跳转十五秒。")
         .supportedFamilies(families)
         .supportedMountingStyles([.elevated, .recessed])
     }
@@ -82,10 +84,15 @@ private struct PracticeFace: View {
     @Environment(\.widgetRenderingMode) private var mode
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(entry.track?.title ?? "还没有播放记录")
-                .font(.subheadline.weight(.semibold)).lineLimit(1)
-                .privacySensitive(entry.track != nil)
+        VStack(alignment: .leading, spacing: family == .systemSmall ? 4 : 5) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(entry.track?.title ?? "还没有播放记录")
+                    .font((family.hasPosterSpace ? Font.title3 : .subheadline).weight(.semibold)).lineLimit(1)
+                if let artist = entry.track?.artistCredit {
+                    WidgetArtistCredit(artist: artist, font: family.hasPosterSpace ? .headline : .caption)
+                }
+            }
+            .privacySensitive(entry.track != nil)
             if let track = entry.track {
                 Group {
                     if let interval = track.playbackInterval(at: entry.date) {
@@ -94,7 +101,7 @@ private struct PracticeFace: View {
                         Text(Duration.seconds(track.elapsed(at: entry.date).rounded(.down)).formatted(.time(pattern: .minuteSecond)))
                     }
                 }
-                .font(.system(size: family.hasPosterSpace ? 72 : (family == .systemMedium ? 44 : 33), weight: .medium, design: .rounded))
+                .font(.system(size: family.hasPosterSpace ? 72 : (family == .systemMedium ? 41 : 30), weight: .medium, design: .rounded))
                 .monospacedDigit().privacySensitive()
                 HStack(spacing: family != .systemSmall ? 15 : 5) {
                     WidgetControl(action: .rewind)
@@ -120,7 +127,7 @@ struct LyricWidget: Widget {
             LyricFace(entry: entry)
         }
         .configurationDisplayName("歌词卡")
-        .description("把当前歌词放在眼前，中号卡片还会显示下一句。")
+        .description("把当前歌词和歌手放在眼前，中号卡片还会显示下一句。")
         .supportedFamilies(families)
         .supportedMountingStyles([.elevated, .recessed])
         .widgetTexture(.paper)
@@ -137,14 +144,21 @@ private struct LyricFace: View {
         let index = entry.track?.lyricIndex(at: entry.date)
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(entry.track?.title ?? "歌词卡").font(.caption.weight(.semibold)).lineLimit(1)
-                    .privacySensitive(entry.track != nil)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(entry.track?.title ?? "歌词卡")
+                        .font((family.hasPosterSpace ? Font.title3 : .caption).weight(.semibold))
+                        .lineLimit(1)
+                    if let artist = entry.track?.artistCredit {
+                        WidgetArtistCredit(artist: artist, font: family.hasPosterSpace ? .headline : .caption2)
+                    }
+                }
+                .privacySensitive(entry.track != nil)
                 Spacer(minLength: 4)
                 if let track = entry.track {
                     WidgetControl(action: track.showsPause(at: entry.date) ? .pause : .play)
                 }
             }
-            .frame(height: 36)
+            .frame(minHeight: 36)
             if let index {
                 if family.hasPosterSpace, index > 0 {
                     Text(verbatim: lines[index - 1].text)

@@ -13,7 +13,12 @@ struct QQCredential: Codable, Sendable {
 
 @MainActor
 final class QQMusicClient {
-    private(set) var credential: QQCredential?
+    private(set) var credential: QQCredential? {
+        didSet {
+            routeCache = nil
+            routingRevision = UUID()
+        }
+    }
     private let session: URLSession
     private let identity = QQDeviceIdentity()
     private var androidSession: (uid: String, sid: String, day: Date)?
@@ -21,6 +26,8 @@ final class QQMusicClient {
     private var songRecords: [String: [String: Any]] = [:]
     private var ownedRecords: [String: [String: Any]] = [:]
     private var generation = 0
+    private var routeCache: (hosts: [String], expires: ContinuousClock.Instant)?
+    private var routingRevision = UUID()
 
     typealias AudioTrackInspection = @MainActor (AudioQuality, URL) async throws -> Bool
     private let inspectAudioTrack: AudioTrackInspection
@@ -190,24 +197,37 @@ final class QQMusicClient {
     }
 
     func stream(track: Track, quality: AudioQuality = .standard) async throws -> StreamResponse {
-        _ = try requireCredential()
+        let account = try requireCredential()
+        let revision = routingRevision
         let song = try await songRecord(track.id)
+        guard revision == routingRevision else { throw CancellationError() }
         let media = song.dict("file").string("media_mid")
         let qualities = AudioQuality.allCases
         let names = qualities.map { $0.filename(songMID: track.id, mediaMID: media) }
         let guid = Self.guid()
-        async let mediaHosts = playbackHosts(guid: guid)
         // Same upstream batch request as song.get_song_urls: authorization is
         // evaluated independently for each ordinary (non-encrypted) file.
         let result = try await cgi(module: "music.vkey.GetVkey", method: "UrlGetVkey",
-            param: ["uin": credential?.musicID ?? "0", "filename": names, "guid": guid,
+            param: ["uin": account.musicID, "filename": names, "guid": guid,
                     "songmid": Array(repeating: track.id, count: qualities.count),
                     "songtype": Array(repeating: song.int("type"), count: qualities.count), "ctx": 0])
-        let hosts = try await mediaHosts
+        guard revision == routingRevision else { throw CancellationError() }
+        let authorizedPaths = result.array("midurlinfo").compactMap { item in
+            item.int("result", default: -1) == 0 ? item.string("purl").nonempty : nil
+        }
+        guard !authorizedPaths.isEmpty else {
+            throw MusicError.message("这首歌暂不可播放，请检查会员权益、版权地区或设备限制。")
+        }
+        let advertisedHosts = result["sip"] as? [String] ?? []
+        let needsDispatch = authorizedPaths.contains { path in
+            QQMediaEndpoint.candidates(path: path, roots: advertisedHosts, includeFallback: false).isEmpty
+        }
+        let dispatchHosts = needsDispatch ? await supplementaryPlaybackHosts(guid: guid) : []
+        try Task.checkCancellation()
+        guard revision == routingRevision else { throw CancellationError() }
         var sources: [AudioQuality: [URL]] = [:]
-        for item in result.array("midurlinfo") {
-            guard item.int("result", default: -1) == 0, !item.string("purl").isEmpty else { continue }
-            let candidates = QQMediaEndpoint.candidates(path: item.string("purl"), roots: hosts)
+        for path in authorizedPaths {
+            let candidates = QQMediaEndpoint.candidates(path: path, roots: advertisedHosts + dispatchHosts)
             // Infer from the returned file so an upstream fallback cannot be
             // advertised as lossless merely because lossless was requested.
             guard let filename = candidates.first?.lastPathComponent,
@@ -226,6 +246,7 @@ final class QQMusicClient {
             }
             if sources[option] != nil { selection = option; break }
         }
+        guard revision == routingRevision else { throw CancellationError() }
         guard let resolved = selection, let candidates = sources[resolved] else {
             throw MusicError.message("这首歌暂不可播放，请检查会员权益、版权地区或设备限制。")
         }
@@ -237,10 +258,32 @@ final class QQMusicClient {
             availableQualities: qualities.filter { sources[$0] != nil }, sourcesToInspect: pending)
     }
 
-    private func playbackHosts(guid: String) async throws -> [String] {
-        let dispatch = try await cgi(module: "music.audioCdnDispatch.cdnDispatch", method: "GetCdnDispatch",
+    private func supplementaryPlaybackHosts(guid: String) async -> [String] {
+        if let routeCache, ContinuousClock.now < routeCache.expires { return routeCache.hosts }
+        return await withTaskGroup(of: [String].self) { group in
+            group.addTask { await self.playbackHosts(guid: guid) }
+            group.addTask {
+                try? await Task.sleep(for: .milliseconds(1_250))
+                return []
+            }
+            let hosts = await group.next() ?? []
+            group.cancelAll()
+            return hosts
+        }
+    }
+
+    private func playbackHosts(guid: String) async -> [String] {
+        let revision = routingRevision
+        let dispatch = try? await cgi(module: "music.audioCdnDispatch.cdnDispatch", method: "GetCdnDispatch",
             param: ["guid": guid, "uid": "0", "use_new_domain": 1, "use_ipv6": 1])
-        return dispatch["sip"] as? [String] ?? []
+        guard let dispatch, revision == routingRevision, !Task.isCancelled else { return [] }
+        let hosts = (dispatch["sip"] as? [String] ?? []).filter { QQMediaEndpoint.secureRoot($0) != nil }
+        let lifetime = min(60, dispatch.int("cacheTime", default: 60), dispatch.int("expiration", default: 60))
+        if !hosts.isEmpty, lifetime > 0 {
+            // Store routing only. A fresh track still needs its own returned authorization.
+            routeCache = (hosts, ContinuousClock.now + .seconds(lifetime))
+        }
+        return hosts
     }
 
     /// Only the selected mix is inspected before playback. Additional authorized
@@ -542,7 +585,7 @@ final class QQMusicClient {
 /// QQ sometimes dispatches plain HTTP nodes as IP/virtual-host/path. Upgrading
 /// that IP to HTTPS breaks hostname validation; select DNS authorities instead.
 enum QQMediaEndpoint {
-    static func candidates(path: String, roots: [String]) -> [URL] {
+    static func candidates(path: String, roots: [String], includeFallback: Bool = true) -> [URL] {
         guard let asset = URLComponents(string: path), asset.user == nil, asset.password == nil,
               asset.fragment == nil,
               asset.scheme == nil || ["http", "https"].contains(asset.scheme?.lowercased() ?? "") else { return [] }
@@ -556,46 +599,58 @@ enum QQMediaEndpoint {
         guard !assetPath.isEmpty, !assetPath.split(separator: "/").contains("..") else { return [] }
 
         var ranked: [(rank: Int, index: Int, url: URL)] = []
+        if var direct = URLComponents(string: path), let host = direct.host?.lowercased(), isMediaHost(host),
+           ["http", "https"].contains(direct.scheme?.lowercased() ?? ""),
+           direct.port == nil || direct.port == 80 || direct.port == 443 {
+            direct.scheme = "https"
+            direct.port = nil
+            if let url = direct.url { ranked.append((-1, 0, url)) }
+        }
         for (index, root) in roots.enumerated() {
-            guard var base = URLComponents(string: root), base.user == nil, base.password == nil,
-                  base.query == nil, base.fragment == nil,
-                  ["http", "https"].contains(base.scheme?.lowercased() ?? ""),
-                  base.port == nil || base.port == 80 || base.port == 443 else { continue }
-            let explicitHTTPS = base.scheme?.lowercased() == "https"
-            var rank = explicitHTTPS ? 0 : 1
-            // A real media DNS authority may intentionally proxy a virtual host
-            // in its path. Preserve that working authority and complete prefix.
-            if let host = base.host?.lowercased(), isMediaHost(host) {
-                base.host = host
-            } else if let embedded = splitEmbeddedHost(base.percentEncodedPath) {
-                base.host = embedded.host
-                base.percentEncodedPath = embedded.path
-                rank = 3
-            } else {
-                continue
-            }
-            guard let host = base.host?.lowercased(), isMediaHost(host) else { continue }
-            base.scheme = "https"
-            base.port = nil
+            guard let route = secureRoot(root) else { continue }
+            var base = route.components
             let prefix = base.percentEncodedPath.hasSuffix("/") ? base.percentEncodedPath : base.percentEncodedPath + "/"
             base.percentEncodedPath = prefix + assetPath.drop(while: { $0 == "/" })
             base.percentEncodedQuery = asset.percentEncodedQuery
-            if let url = base.url { ranked.append((rank, index, url)) }
+            if let url = base.url { ranked.append((route.rank, index, url)) }
         }
         // This HTTPS fallback is also the upstream library's documented media domain.
         // The CDN test object verified TLS and Range support on it during diagnosis.
-        let fallbackHosts = ["isure.stream.qqmusic.qq.com"] + (embeddedHost.map { [$0] } ?? [])
-        for (index, host) in fallbackHosts.enumerated() {
-            var base = URLComponents()
-            base.scheme = "https"
-            base.host = host
-            base.percentEncodedPath = "/" + assetPath.drop(while: { $0 == "/" })
-            base.percentEncodedQuery = asset.percentEncodedQuery
-            if let url = base.url { ranked.append((index == 0 ? 2 : 3, roots.count + index, url)) }
+        if includeFallback {
+            let fallbackHosts = ["isure.stream.qqmusic.qq.com"] + (embeddedHost.map { [$0] } ?? [])
+            for (index, host) in fallbackHosts.enumerated() {
+                var base = URLComponents()
+                base.scheme = "https"
+                base.host = host
+                base.percentEncodedPath = "/" + assetPath.drop(while: { $0 == "/" })
+                base.percentEncodedQuery = asset.percentEncodedQuery
+                if let url = base.url { ranked.append((index == 0 ? 2 : 3, roots.count + index, url)) }
+            }
         }
         var seen: Set<String> = []
         return ranked.sorted { ($0.rank, $0.index) < ($1.rank, $1.index) }
             .compactMap { seen.insert($0.url.absoluteString).inserted ? $0.url : nil }
+    }
+
+    fileprivate static func secureRoot(_ string: String) -> (components: URLComponents, rank: Int)? {
+        guard var base = URLComponents(string: string), base.user == nil, base.password == nil,
+              base.query == nil, base.fragment == nil,
+              ["http", "https"].contains(base.scheme?.lowercased() ?? ""),
+              base.port == nil || base.port == 80 || base.port == 443 else { return nil }
+        var rank = base.scheme?.lowercased() == "https" ? 0 : 1
+        // A valid media authority can proxy another host in its path.
+        if let host = base.host?.lowercased(), isMediaHost(host) {
+            base.host = host
+        } else if let embedded = splitEmbeddedHost(base.percentEncodedPath) {
+            base.host = embedded.host
+            base.percentEncodedPath = embedded.path
+            rank = 3
+        } else {
+            return nil
+        }
+        base.scheme = "https"
+        base.port = nil
+        return (base, rank)
     }
 
     private static func isMediaHost(_ host: String) -> Bool {

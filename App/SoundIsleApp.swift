@@ -107,7 +107,7 @@ extension WidgetTransport {
             // Keep it until AVPlayer has finished the bookmark seek and audio is running.
             if needsAudio, UIApplication.shared.applicationState != .active {
                 let clock = ContinuousClock()
-                let deadline = clock.now + .seconds(12)
+                let deadline = clock.now + (player.isPreparingSeekIndex ? .seconds(30) : .seconds(12))
                 var previous = player.lyricPlaybackPosition
                 while request == sequence, selected == player.currentTrack?.id, player.wantsPlayback {
                     try Task.checkCancellation()

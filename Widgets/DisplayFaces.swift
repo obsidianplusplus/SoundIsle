@@ -9,7 +9,7 @@ struct LyricSpotlightWidget: Widget {
             LyricSpotlightFace(entry: entry)
         }
         .configurationDisplayName("一句歌词")
-        .description("居中展示正在唱的这一句，给文字留出空间。")
+        .description("用大字显示正在唱的一句，并在下方署上歌手名字。")
         .supportedFamilies(displaySizes)
         .supportedMountingStyles([.elevated, .recessed])
         .widgetTexture(.paper)
@@ -22,7 +22,7 @@ struct LyricPageWidget: Widget {
             LyricPageFace(entry: entry)
         }
         .configurationDisplayName("歌词诗页")
-        .description("把相邻几句排成诗页，当前句随音乐向下移动。")
+        .description("把相邻几句排成诗页，显示歌手并突出当前句。")
         .supportedFamilies(displaySizes)
         .supportedMountingStyles([.elevated, .recessed])
         .widgetTexture(.paper)
@@ -35,7 +35,7 @@ struct CoverWidget: Widget {
             CoverFace(entry: entry)
         }
         .configurationDisplayName("纯封面")
-        .description("用一张完整的专辑封面布置桌面或墙面。")
+        .description("用一张完整的专辑封面和歌手署名布置桌面或墙面。")
         .supportedFamilies(displaySizes)
         .supportedMountingStyles([.elevated, .recessed])
         .contentMarginsDisabled()
@@ -85,20 +85,27 @@ private struct LyricSpotlightFace: View {
         let lines = entry.track?.lyrics ?? []
         let index = entry.track?.lyricIndex(at: entry.date)
         let text = index.map { lines[$0].text } ?? lines.first?.text
-        Text(verbatim: text ?? entry.lyricEmptyText)
-            .font(.system(size: text == nil ? 17 : fontSize, weight: .medium, design: .serif))
-            .lineSpacing(family.hasPosterSpace ? 8 : 3)
-            .minimumScaleFactor(0.55)
-            .lineLimit(family == .systemMedium ? 3 : (family.hasPosterSpace ? 7 : 4))
-            .multilineTextAlignment(.center)
-            .foregroundStyle(entry.lyricColor(active: index != nil, mode: mode))
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .privacySensitive(text != nil)
-            .containerBackground(for: .widget) {
-                LinearGradient(colors: [Color(red: 0.10, green: 0.17, blue: 0.22),
-                                        Color(red: 0.065, green: 0.075, blue: 0.12)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
+        VStack(spacing: family.hasPosterSpace ? 12 : 6) {
+            Text(verbatim: text ?? entry.lyricEmptyText)
+                .font(.system(size: text == nil ? 17 : fontSize, weight: .medium, design: .serif))
+                .lineSpacing(family.hasPosterSpace ? 8 : 3)
+                .minimumScaleFactor(0.55)
+                .lineLimit(family == .systemMedium ? 3 : (family.hasPosterSpace ? 7 : 4))
+                .multilineTextAlignment(.center)
+                .foregroundStyle(entry.lyricColor(active: index != nil, mode: mode))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .privacySensitive(text != nil)
+            if let artist = entry.track?.artistCredit {
+                WidgetArtistCredit(artist: artist, font: family.hasPosterSpace ? .headline : .caption)
+                    .layoutPriority(1)
             }
+        }
+        .foregroundStyle(mode == .fullColor ? Color.white : .primary)
+        .containerBackground(for: .widget) {
+            LinearGradient(colors: [Color(red: 0.10, green: 0.17, blue: 0.22),
+                                    Color(red: 0.065, green: 0.075, blue: 0.12)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+        }
     }
 
     private var fontSize: CGFloat {
@@ -121,23 +128,30 @@ private struct LyricPageFace: View {
         let index = entry.track?.lyricIndex(at: entry.date)
         let capacity = family == .systemSmall ? 2 : (family == .systemMedium ? 3 : (family == .systemExtraLargePortrait ? 7 : 5))
         let first = min(max(0, (index ?? 0) - (capacity - 1) / 2), max(0, lines.count - capacity))
-        VStack(alignment: .leading, spacing: family.hasPosterSpace ? 15 : 6) {
-            if lines.isEmpty {
-                Text(verbatim: entry.lyricEmptyText).font(.subheadline)
-            } else {
-                ForEach(first..<min(first + capacity, lines.count), id: \.self) { row in
-                    let active = row == index
-                    Text(verbatim: lines[row].text)
-                        .font(.system(size: pointSize(active: active), weight: active ? .bold : .regular))
-                        .lineLimit(active ? 2 : 1)
-                        .minimumScaleFactor(active ? 0.65 : 0.85)
-                        .foregroundStyle(entry.lyricColor(active: active, mode: mode))
-                        .layoutPriority(active ? 1 : 0)
-                        .privacySensitive()
+        VStack(alignment: .leading, spacing: family.hasPosterSpace ? 12 : 6) {
+            VStack(alignment: .leading, spacing: family.hasPosterSpace ? 12 : 5) {
+                if lines.isEmpty {
+                    Text(verbatim: entry.lyricEmptyText).font(.subheadline)
+                } else {
+                    ForEach(first..<min(first + capacity, lines.count), id: \.self) { row in
+                        let active = row == index
+                        Text(verbatim: lines[row].text)
+                            .font(.system(size: pointSize(active: active), weight: active ? .bold : .regular))
+                            .lineLimit(active ? 2 : 1)
+                            .minimumScaleFactor(active ? 0.65 : 0.85)
+                            .foregroundStyle(entry.lyricColor(active: active, mode: mode))
+                            .layoutPriority(active ? 1 : 0)
+                            .privacySensitive()
+                    }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            if let artist = entry.track?.artistCredit {
+                WidgetArtistCredit(artist: artist, font: family.hasPosterSpace ? .headline : .caption)
+                    .layoutPriority(1)
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .foregroundStyle(mode == .fullColor ? Color.white : .primary)
         .containerBackground(for: .widget) {
             LinearGradient(colors: [Color(red: 0.16, green: 0.12, blue: 0.14),
                                     Color(red: 0.23, green: 0.17, blue: 0.16)],
@@ -153,19 +167,30 @@ private struct LyricPageFace: View {
 
 private struct CoverFace: View {
     let entry: PlaybackEntry
+    @Environment(\.widgetFamily) private var family
+    @Environment(\.widgetRenderingMode) private var mode
 
     var body: some View {
         Group {
             if let track = entry.track {
-                SleeveArtwork(entry: entry)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(Text(verbatim: "\(track.title)，\(track.artist)"))
-                    .privacySensitive()
+                VStack(spacing: 0) {
+                    SleeveArtwork(entry: entry)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(Text(verbatim: track.title))
+                        .privacySensitive()
+                    if let artist = track.artistCredit {
+                        WidgetArtistCredit(artist: artist, font: family.hasPosterSpace ? .headline : .caption)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, family.hasPosterSpace ? 9 : 5)
+                            .layoutPriority(1)
+                    }
+                }
             } else {
                 Text("播放音乐后显示封面").font(.subheadline)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .foregroundStyle(mode == .fullColor ? Color.white : .primary)
         .containerBackground(for: .widget) { Color(red: 0.075, green: 0.085, blue: 0.10) }
     }
 }
@@ -251,9 +276,9 @@ private struct SongPosterFace: View {
             Text(verbatim: track.title)
                 .font(.system(size: family.hasPosterSpace ? 29 : 17, weight: .bold, design: .serif))
                 .minimumScaleFactor(0.7).lineLimit(family == .systemSmall ? 1 : 3)
-            Text(verbatim: track.artist)
-                .font(family.hasPosterSpace ? .headline : .caption)
-                .lineLimit(2)
+            if let artist = track.artistCredit {
+                WidgetArtistCredit(artist: artist, font: family.hasPosterSpace ? .headline : .caption, lines: 2)
+            }
             if family.hasPosterSpace, let album = track.album, !album.isEmpty {
                 Text(verbatim: album).font(.subheadline).lineLimit(2)
             }
@@ -286,10 +311,9 @@ private struct SongTitleFace: View {
                     .font(.system(size: family.hasPosterSpace ? 57 : 28, weight: .bold, design: .rounded))
                     .minimumScaleFactor(0.55)
                     .lineLimit(family.hasPosterSpace ? 5 : 3)
-                Text(verbatim: track.artist)
-                    .font(family.hasPosterSpace ? .title3 : .subheadline)
-                    .minimumScaleFactor(0.75)
-                    .lineLimit(2)
+                if let artist = track.artistCredit {
+                    WidgetArtistCredit(artist: artist, font: family.hasPosterSpace ? .title3 : .subheadline, lines: 2)
+                }
             } else {
                 Text("播放音乐后显示歌名").font(.subheadline)
             }
