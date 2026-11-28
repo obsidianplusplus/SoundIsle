@@ -78,26 +78,48 @@ private struct AppContainer: View {
 
 extension WidgetTransport {
     @MainActor init(store: AppStore) {
+        var sequence: UInt64 = 0
         self.init { action in
+            sequence &+= 1
+            let request = sequence
             let player = store.player
             guard player.currentTrack != nil else { throw MusicError.message("请先在声屿中选择一首歌。") }
+            var loading: Task<Void, Never>?
             switch action {
             case .play:
-                if !player.wantsPlayback { await player.resumePlayback()?.value }
+                if !player.wantsPlayback { loading = player.resumePlayback() }
             case .pause:
-                // An interrupting session may have stopped the clock while the
-                // player still intends to resume. An explicit pause cancels that.
                 player.pausePlayback()
-            case .previous: await player.previous()?.value
-            case .next: await player.next()?.value
+            case .previous: loading = player.previous()
+            case .next: loading = player.next()
             case .rewind: player.seek(to: player.lyricPlaybackPosition - 15)
             case .forward: player.seek(to: player.lyricPlaybackPosition + 15)
             }
-            // Player callbacks already saved the bookmark. Publish the final clock
-            // without synchronously encoding the entire queue a second time.
+            let selected = player.currentTrack?.id
+            let needsAudio = player.wantsPlayback && !player.isPlaying
+            await loading?.value
+            guard request == sequence, selected == player.currentTrack?.id else { return }
             store.savePlayback(immediately: false)
-            if action == .play || action == .next || action == .previous, let message = player.errorMessage {
+            if let message = player.errorMessage, action == .play || action == .next || action == .previous {
                 throw MusicError.message(message)
+            }
+            // A cold AudioPlaybackIntent keeps the background host eligible to run.
+            // Keep it until AVPlayer has finished the bookmark seek and audio is running.
+            if needsAudio, UIApplication.shared.applicationState != .active {
+                let clock = ContinuousClock()
+                let deadline = clock.now + .seconds(12)
+                var previous = player.lyricPlaybackPosition
+                while request == sequence, selected == player.currentTrack?.id, player.wantsPlayback {
+                    try Task.checkCancellation()
+                    let position = player.lyricPlaybackPosition
+                    if player.isPlaying, position > previous + 0.005 { return }
+                    previous = position
+                    guard clock.now < deadline else { throw MusicError.message("等待音频开始播放超时。") }
+                    try await Task.sleep(for: .milliseconds(60))
+                }
+                if request == sequence, selected == player.currentTrack?.id, let message = player.errorMessage {
+                    throw MusicError.message(message)
+                }
             }
         }
     }
