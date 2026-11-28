@@ -1,23 +1,83 @@
 import Foundation
 import Observation
 
+/// A visible end-of-list marker can fire more than once. Each page has one
+/// active request, and a refresh invalidates replies from the previous list.
+struct CatalogPagination {
+    struct Page: Equatable {
+        let number: Int
+        let id = UUID()
+    }
+
+    private(set) var pending: Page?
+    private var receivedPages: Set<[String]> = []
+    private(set) var isLoading = false
+    private(set) var failed = false
+    var request: UUID? { isLoading ? pending?.id : nil }
+    var automaticPage: Page? { isLoading || failed ? nil : pending }
+
+    mutating func begin(_ number: Int) -> UUID {
+        if number == 1 { receivedPages.removeAll() }
+        let page = Page(number: number)
+        pending = page
+        isLoading = true
+        failed = false
+        return page.id
+    }
+
+    mutating func finish(ids: [String], next: Int?) {
+        // A page can overlap entirely with created playlists or nearby tracks.
+        // Stop if the server returns a repeated page or a non-advancing cursor.
+        if let next, let current = pending, next > current.number, !ids.isEmpty,
+           receivedPages.insert(ids).inserted {
+            pending = Page(number: next)
+        } else {
+            pending = nil
+        }
+        isLoading = false
+    }
+
+    mutating func finish(error: any Error) {
+        isLoading = false
+        failed = !(error is CancellationError || (error as? URLError)?.code == .cancelled)
+    }
+
+    func accepts(_ page: Page) -> Bool { pending == page && !isLoading }
+}
+
+private extension Array where Element: Identifiable {
+    mutating func appendUnique(_ page: [Element]) {
+        var seen = Set(map(\.id))
+        let additions = page.filter { seen.insert($0.id).inserted }
+        append(contentsOf: additions)
+    }
+}
+
 @MainActor @Observable
 final class AppStore {
     var selectedSection: AppSection = .discover
     private(set) var isDemo = true
     private(set) var profile: UserProfile?
-    var likesHasMore = false
-    private var likesNextPage = 1
-    var playlists: [MusicPlaylist] = []
+    private(set) var likesPaging = CatalogPagination()
+    private(set) var libraryPaging = CatalogPagination()
+    private(set) var searchPaging = CatalogPagination()
+    private(set) var playlistPaging = CatalogPagination()
+    var likesHasMore: Bool { (likesPaging.pending?.number ?? 0) > 1 }
+    var playlists: [MusicPlaylist] = [] {
+        didSet { ownedPlaylists = playlists.filter(\.isOwned) }
+    }
+    private(set) var ownedPlaylists: [MusicPlaylist] = []
     var featuredPlaylists: [MusicPlaylist] = []
     var recommendedTracks: [Track] = []
-    var likedTracks: [Track] = []
+    var likedTracks: [Track] = [] {
+        didSet { likedTrackIDs = Set(likedTracks.map(\.id)) }
+    }
+    private var likedTrackIDs: Set<Track.ID> = []
     var recentTracks: [Track] = []
     var searchResults: [Track] = []
     var searchQuery = ""
-    var searchHasMore = false
     var isLoading = false
-    var isSearching = false
+    var isSearching: Bool { searchPaging.isLoading }
     var errorMessage: String?
     var toastMessage: String?
     var showLogin = false
@@ -28,17 +88,17 @@ final class AppStore {
         didSet { UserDefaults.standard.set(theme.rawValue, forKey: "appearance.theme") }
     }
     private(set) var preferredAudioQuality: AudioQuality = AudioQuality(rawValue: UserDefaults.standard.string(forKey: "playback.audioQuality") ?? "") ?? .standard
+    private var trackAudioQuality: AudioQuality = .standard
     private(set) var availableAudioQualities: [AudioQuality] = []
     private(set) var isChangingAudioQuality = false
     private(set) var isResolvingPlayback = false
     private var restoredQualityLookup: Task<Void, Never>?
     var isLookingUpQualities: Bool { isResolvingPlayback || restoredQualityLookup != nil }
     private(set) var isLoadingLyrics = false
+    @ObservationIgnored private var lyricRequest: Task<Void, Never>?
     var selectedPlaylist: MusicPlaylist?
     var playlistTracks: [Track] = []
-    var isPlaylistLoading = false
-    var playlistHasMore = false
-    private var playlistNextPage = 1
+    var isPlaylistLoading: Bool { playlistPaging.isLoading }
     private var demoPlaylistTracks: [String: [Track]] = [:]
     var authMessage: String?
     var isAuthenticating = false
@@ -54,38 +114,38 @@ final class AppStore {
     @ObservationIgnored private var playbackRequest = UUID()
     @ObservationIgnored private var audioQualityRequest = UUID()
     @ObservationIgnored private var spatialInspection: Task<Void, Never>?
-    @ObservationIgnored private var searchRequest = UUID()
-    @ObservationIgnored private var playlistRequest = UUID()
     @ObservationIgnored private var homeRequest = UUID()
     @ObservationIgnored private var sessionRevision = UUID()
     @ObservationIgnored private var authRequest: UUID?
     @ObservationIgnored private var restorationRequest: UUID?
     @ObservationIgnored private var pendingLikes: Set<String> = []
-    @ObservationIgnored private var searchPage = 1
     @ObservationIgnored private var lastSearch = ""
     var isAuthenticated: Bool { profile != nil && !isDemo }
     var hasPendingAccount: Bool { api.credential != nil && profile == nil }
     var nickname: String { profile?.nickname ?? "音乐漫游者" }
-    var allPlaylistCount: Int { playlists.count }
+    var playlistCountLabel: String {
+        let hasMore = (libraryPaging.pending?.number ?? 0) > 1
+        return "\(playlists.count)" + (hasMore ? "+" : "")
+    }
 
     init(bookmarks: PlaybackBookmarkFiles = PlaybackBookmarkFiles()) {
         self.bookmarks = bookmarks
         api = QQMusicClient(credentialData: vault.read())
         configureDemo()
         player.onSelect = { [weak self] track in
-            guard let self else { return }
+            guard let self else { return nil }
             let request = playbackRequest
             let revision = sessionRevision
-            Task { @MainActor [weak self] in
+            return Task { @MainActor [weak self] in
                 guard let self, request == self.playbackRequest, revision == self.sessionRevision else { return }
                 await self.play(track)
             }
         }
         player.onPlaybackChanged = { [weak self] immediate in self?.savePlayback(immediately: immediate) }
         player.onReload = { [weak self] track in
-            guard let self else { return }
+            guard let self else { return nil }
             let request = self.playbackRequest
-            Task { @MainActor [weak self] in
+            return Task { @MainActor [weak self] in
                 guard let self, request == self.playbackRequest, self.player.currentTrack?.id == track.id else { return }
                 await self.resolvePlayback(track)
             }
@@ -147,8 +207,7 @@ final class AppStore {
     private func clearCatalog() {
         playlists = []; featuredPlaylists = []; recommendedTracks = []; likedTracks = []
         recentTracks = []; searchResults = []; selectedPlaylist = nil; playlistTracks = []
-        searchQuery = ""; searchHasMore = false; lastSearch = ""
-        likesHasMore = false; playlistHasMore = false; isPlaylistLoading = false; isSearching = false
+        searchQuery = ""; lastSearch = ""
     }
     private func configureDemo() {
         featuredPlaylists = DemoCatalog.playlists
@@ -182,12 +241,14 @@ final class AppStore {
         authMessage = nil; captchaURL = nil; errorMessage = nil
     }
     private func invalidateAccountRequests() {
-        sessionRevision = UUID(); playbackRequest = UUID(); searchRequest = UUID()
+        lyricRequest?.cancel(); lyricRequest = nil
+        sessionRevision = UUID(); playbackRequest = UUID()
+        libraryPaging = .init(); likesPaging = .init(); playlistPaging = .init(); searchPaging = .init()
         audioQualityRequest = UUID(); availableAudioQualities = []
         spatialInspection?.cancel()
         restoredQualityLookup?.cancel(); restoredQualityLookup = nil
         isChangingAudioQuality = false; isResolvingPlayback = false; isLoadingLyrics = false
-        playlistRequest = UUID(); homeRequest = UUID(); pendingLikes.removeAll()
+        homeRequest = UUID(); pendingLikes.removeAll()
         isLoading = false
     }
     private func invalidateAuthentication() {
@@ -343,92 +404,132 @@ final class AppStore {
     func refreshLibrary() async {
         guard !isDemo else { return }
         let revision = sessionRevision
-        let client = api
-        do {
-            let response = try await client.playlists()
-            guard revision == sessionRevision, api === client else { return }
-            playlists = response.playlists
-            await syncLikes()
-        } catch { if revision == sessionRevision, api === client { handle(error) } }
+        await fetchLibrary(page: 1)
+        guard revision == sessionRevision else { return }
+        await syncLikes()
     }
+
+    func loadLibraryPage(_ page: CatalogPagination.Page) async {
+        guard libraryPaging.accepts(page) else { return }
+        await fetchLibrary(page: page.number)
+    }
+
+    private func fetchLibrary(page: Int) async {
+        let request = libraryPaging.begin(page)
+        do {
+            let result = try await api.playlists(page: page)
+            guard libraryPaging.request == request else { return }
+            if page == 1 { playlists = [] }
+            playlists.appendUnique(result.playlists)
+            libraryPaging.finish(ids: result.playlists.map(\.id), next: result.nextPage)
+        } catch {
+            guard libraryPaging.request == request else { return }
+            libraryPaging.finish(error: error)
+            handlePageError(error)
+        }
+    }
+
     func syncLikes() async {
         guard !isDemo else { return }
-        let revision = sessionRevision
-        let client = api
-        do {
-            let response = try await client.likes(page: 1)
-            guard revision == sessionRevision, api === client else { return }; likedTracks = response.tracks
-            likesHasMore = response.hasMore ?? false; likesNextPage = response.nextPage ?? 2
-        } catch { if revision == sessionRevision, api === client { handle(error) } }
+        await fetchLikes(page: 1)
     }
-    func loadMoreLikes() async {
-        guard !isDemo, likesHasMore else { return }
-        let revision = sessionRevision
-        let client = api
-        do {
-            let response = try await client.likes(page: likesNextPage)
-            guard revision == sessionRevision, api === client else { return }
-            let existing = Set(likedTracks.map(\.id))
-            likedTracks.append(contentsOf: response.tracks.filter { !existing.contains($0.id) })
-            likesHasMore = response.hasMore ?? false; likesNextPage = response.nextPage ?? (likesNextPage + 1)
-        } catch { if revision == sessionRevision, api === client { handle(error) } }
+
+    func loadLikesPage(_ page: CatalogPagination.Page) async {
+        guard likesPaging.accepts(page) else { return }
+        await fetchLikes(page: page.number)
     }
+
+    private func fetchLikes(page: Int) async {
+        let request = likesPaging.begin(page)
+        do {
+            let response = try await api.likes(page: page)
+            guard likesPaging.request == request else { return }
+            if page == 1 { likedTracks = [] }
+            likedTracks.appendUnique(response.tracks)
+            let next = response.hasMore == true ? response.nextPage ?? (page + 1) : nil
+            likesPaging.finish(ids: response.tracks.map(\.id), next: next)
+        } catch {
+            guard likesPaging.request == request else { return }
+            likesPaging.finish(error: error)
+            handlePageError(error)
+        }
+    }
+
     func openPlaylist(_ playlist: MusicPlaylist) async {
-        selectedPlaylist = playlist; playlistTracks = []; isPlaylistLoading = true; playlistHasMore = false; playlistNextPage = 1
-        let requestID = UUID(); playlistRequest = requestID
-        let revision = sessionRevision
-        let client = api
-        defer { if playlistRequest == requestID { isPlaylistLoading = false } }
+        selectedPlaylist = playlist
+        playlistTracks = []
+        playlistPaging = .init()
         if isDemo { playlistTracks = demoPlaylistTracks[playlist.id] ?? DemoCatalog.tracks; return }
-        do {
-            let response = try await client.playlist(id: playlist.id, page: 1)
-            guard playlistRequest == requestID, revision == sessionRevision, api === client else { return }
-            selectedPlaylist = response.playlist; playlistTracks = response.tracks
-            playlistHasMore = response.hasMore ?? false; playlistNextPage = response.nextPage ?? 2
-        } catch { if playlistRequest == requestID, revision == sessionRevision, api === client { handle(error) } }
+        await fetchPlaylist(playlist, page: 1)
     }
-    func search(reset: Bool = true) async {
+
+    func loadPlaylistPage(_ page: CatalogPagination.Page) async {
+        guard let playlist = selectedPlaylist, playlistPaging.accepts(page) else { return }
+        await fetchPlaylist(playlist, page: page.number)
+    }
+
+    private func fetchPlaylist(_ playlist: MusicPlaylist, page: Int) async {
+        let request = playlistPaging.begin(page)
+        do {
+            let response = try await api.playlist(id: playlist.id, page: page)
+            guard playlistPaging.request == request, selectedPlaylist?.id == playlist.id else { return }
+            if page == 1 { selectedPlaylist = response.playlist }
+            playlistTracks.appendUnique(response.tracks)
+            let next = response.hasMore == true ? response.nextPage ?? (page + 1) : nil
+            playlistPaging.finish(ids: response.tracks.map(\.id), next: next)
+        } catch {
+            guard playlistPaging.request == request, selectedPlaylist?.id == playlist.id else { return }
+            playlistPaging.finish(error: error)
+            handlePageError(error)
+        }
+    }
+
+    func search(ifNeeded: Bool = false) async {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let requestID = UUID(); searchRequest = requestID
-        let revision = sessionRevision
-        let client = api
-        guard !query.isEmpty else { searchResults = []; searchHasMore = false; isSearching = false; return }
-        if reset { searchPage = 1; searchResults = []; lastSearch = query }
-        isSearching = true
-        defer { if searchRequest == requestID { isSearching = false } }
+        guard !query.isEmpty else {
+            searchResults = []; searchPaging = .init(); lastSearch = ""; return
+        }
+        if query == lastSearch {
+            if searchPaging.isLoading { return }
+            if ifNeeded, !searchPaging.failed, searchPaging.pending?.number != 1 { return }
+        }
+        lastSearch = query
+        searchResults = []
+        searchPaging = .init()
         if isDemo {
             searchResults = DemoCatalog.tracks.filter { "\($0.title) \($0.artist) \($0.album)".localizedCaseInsensitiveContains(query) }
-            searchHasMore = false; return
+            return
         }
+        await fetchSearch(query: query, page: 1)
+    }
+
+    func loadSearchPage(_ page: CatalogPagination.Page) async {
+        guard searchPaging.accepts(page),
+              lastSearch == searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+        await fetchSearch(query: lastSearch, page: page.number)
+    }
+
+    private func fetchSearch(query: String, page: Int) async {
+        let request = searchPaging.begin(page)
         do {
-            let requestedPage = reset ? 1 : searchPage + 1
-            let response = try await client.search(query: query, page: requestedPage)
-            guard searchRequest == requestID, revision == sessionRevision, api === client,
-                  query == searchQuery.trimmingCharacters(in: .whitespacesAndNewlines), !Task.isCancelled else { return }
-            let existingIDs = Set(searchResults.map(\.id))
-            searchResults.append(contentsOf: response.tracks.filter { !existingIDs.contains($0.id) })
-            searchHasMore = response.hasMore; searchPage = requestedPage
-        } catch { if searchRequest == requestID, revision == sessionRevision, api === client { handle(error) } }
+            let response = try await api.search(query: query, page: page)
+            guard searchPaging.request == request else { return }
+            guard query == searchQuery.trimmingCharacters(in: .whitespacesAndNewlines), !Task.isCancelled else {
+                searchPaging = .init(); return
+            }
+            searchResults.appendUnique(response.tracks)
+            searchPaging.finish(ids: response.tracks.map(\.id), next: response.hasMore ? page + 1 : nil)
+        } catch {
+            guard searchPaging.request == request else { return }
+            searchPaging.finish(error: error)
+            handlePageError(error)
+        }
     }
-    func loadMoreSearch() async {
-        guard !isSearching, searchHasMore, lastSearch == searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
-        await search(reset: false)
+
+    private func handlePageError(_ error: any Error) {
+        if case MusicError.unauthorized = error { handle(error) }
     }
-    func loadMorePlaylist() async {
-        guard !isDemo, playlistHasMore, !isPlaylistLoading, let selected = selectedPlaylist else { return }
-        let requestID = playlistRequest
-        let revision = sessionRevision
-        let client = api
-        isPlaylistLoading = true
-        defer { if requestID == playlistRequest { isPlaylistLoading = false } }
-        do {
-            let response = try await client.playlist(id: selected.id, page: playlistNextPage)
-            guard requestID == playlistRequest, revision == sessionRevision, api === client else { return }
-            let existing = Set(playlistTracks.map(\.id))
-            playlistTracks.append(contentsOf: response.tracks.filter { !existing.contains($0.id) })
-            playlistHasMore = response.hasMore ?? false; playlistNextPage = response.nextPage ?? (playlistNextPage + 1)
-        } catch { if requestID == playlistRequest, revision == sessionRevision, api === client { handle(error) } }
-    }
+
     func createPlaylist(title: String) async -> Bool {
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty, title.count <= 40 else { errorMessage = "歌单名称须为 1–40 个字符。"; return false }
@@ -486,7 +587,7 @@ final class AppStore {
             persistDemoPlaylists(); toastMessage = "已从歌单移除"
         } catch { if revision == sessionRevision, api === client { handle(error) } }
     }
-    func isLiked(_ track: Track) -> Bool { likedTracks.contains { $0.id == track.id } }
+    func isLiked(_ track: Track) -> Bool { likedTrackIDs.contains(track.id) }
     func toggleLike(_ track: Track) {
         let liked = !isLiked(track)
         if isDemo {
@@ -516,6 +617,7 @@ final class AppStore {
         guard let owner else { handle(MusicError.unauthorized); return }
         if playbackOwner != owner { detachPlayback() }
         playbackOwner = owner
+        trackAudioQuality = preferredAudioQuality
         player.prepare(track, context: context)
         await resolvePlayback(track)
     }
@@ -527,13 +629,9 @@ final class AppStore {
         spatialInspection?.cancel()
         restoredQualityLookup?.cancel(); restoredQualityLookup = nil
         isChangingAudioQuality = false; isResolvingPlayback = true
+        lyricRequest?.cancel(); lyricRequest = nil
         isLoadingLyrics = !local
-        defer {
-            if playbackRequest == requestID {
-                isResolvingPlayback = false
-                isLoadingLyrics = false
-            }
-        }
+        defer { if playbackRequest == requestID { isResolvingPlayback = false } }
         let revision = sessionRevision
         let client = api
         do {
@@ -545,12 +643,12 @@ final class AppStore {
                 try player.load(urls: [local])
                 stream = nil
             } else {
-                // A preference change during resolution applies to this track as well.
-                var requestedQuality = preferredAudioQuality
+                // Only a selection in the player can change this in-flight track.
+                var requestedQuality = trackAudioQuality
                 var resolvedStream = try await client.stream(track: track, quality: requestedQuality)
                 guard playbackRequest == requestID, revision == sessionRevision, api === client else { return }
-                while requestedQuality != preferredAudioQuality {
-                    requestedQuality = preferredAudioQuality
+                while requestedQuality != trackAudioQuality {
+                    requestedQuality = trackAudioQuality
                     resolvedStream = try await client.stream(track: track, quality: requestedQuality)
                     guard playbackRequest == requestID, revision == sessionRevision, api === client else { return }
                 }
@@ -569,16 +667,28 @@ final class AppStore {
             recent = [track] + recent.prefix(99)
             saveTracks(recent, key: key)
             if key == historyKey { recentTracks = recent }
-            if local { player.lyrics = DemoCatalog.lyrics }
-            else {
-                // Lyrics failing must not stop otherwise valid audio playback.
-                if let response = try? await client.lyrics(track: track), playbackRequest == requestID,
-                   revision == sessionRevision, api === client {
-                    player.lyrics = response.lines
+            if local {
+                player.lyrics = DemoCatalog.lyrics
+                savePlayback(immediately: false)
+            } else {
+                // Transport commands finish as soon as the authorized media is installed.
+                // Lyrics may take another network round trip.
+                lyricRequest = Task { @MainActor [weak self] in
+                    let response = try? await client.lyrics(track: track)
+                    guard !Task.isCancelled, let self, self.playbackRequest == requestID,
+                          self.sessionRevision == revision, self.api === client,
+                          self.player.currentTrack?.id == track.id else { return }
+                    self.lyricRequest = nil
+                    self.isLoadingLyrics = false
+                    if let response {
+                        self.player.lyrics = response.lines
+                        self.savePlayback(immediately: false)
+                    }
                 }
             }
         } catch {
             guard playbackRequest == requestID, revision == sessionRevision, api === client else { return }
+            isLoadingLyrics = false
             player.fail(error.localizedDescription); handle(error)
         }
     }
@@ -591,7 +701,7 @@ final class AppStore {
 
     var selectedAudioQuality: AudioQuality? {
         guard !isLocalPlayback, player.currentTrack != nil else { return preferredAudioQuality }
-        return player.actualQuality ?? preferredAudioQuality.fallbackOrder.first(where: availableAudioQualities.contains)
+        return player.actualQuality ?? trackAudioQuality.fallbackOrder.first(where: availableAudioQualities.contains)
             ?? availableAudioQualities.first
     }
 
@@ -620,14 +730,21 @@ final class AppStore {
         }
     }
 
-    func changeAudioQuality(to quality: AudioQuality) async {
+    func setPreferredAudioQuality(_ quality: AudioQuality) {
         preferredAudioQuality = quality
         UserDefaults.standard.set(quality.rawValue, forKey: "playback.audioQuality")
-        // The in-flight play operation resolves the latest preference before loading.
-        guard !isLocalPlayback, !isResolvingPlayback, let track = player.currentTrack else { return }
+    }
+
+    func changeAudioQuality(to quality: AudioQuality) async {
+        guard !isLocalPlayback, let track = player.currentTrack, availableAudioQualities.contains(quality) else { return }
+        if isResolvingPlayback {
+            trackAudioQuality = quality
+            return
+        }
         // A restored track has no AVPlayer item yet. Keep its first resume on the
         // full playback path, which refreshes authorization and also fetches lyrics.
         if player.actualQuality == nil {
+            trackAudioQuality = quality
             if restoredQualityLookup != nil { refreshRestoredQualities(for: track) }
             return
         }
@@ -642,6 +759,7 @@ final class AppStore {
             guard audioQualityRequest == requestID, playbackRequest == playbackID,
                   revision == sessionRevision, api === client, player.currentTrack?.id == track.id else { return }
             try player.replaceStream(stream)
+            trackAudioQuality = quality
             showQualities(for: stream, client: client)
             if let notice = stream.qualityNotice { toastMessage = notice }
         } catch {
@@ -667,9 +785,11 @@ final class AppStore {
             return
         }
         playbackOwner = owner
+        trackAudioQuality = preferredAudioQuality
         player.prepare(mark.track, context: mark.queue, bookmark: mark)
         if mark.track.demoResource != nil {
             player.lyrics = DemoCatalog.lyrics
+            savePlayback(immediately: false)
         } else {
             refreshRestoredQualities(for: mark.track)
         }
@@ -679,7 +799,7 @@ final class AppStore {
         restoredQualityLookup?.cancel()
         let client = api
         let playbackID = playbackRequest
-        let preference = preferredAudioQuality
+        let preference = trackAudioQuality
         restoredQualityLookup = Task { [weak self] in
             let stream = try? await client.stream(track: track, quality: preference)
             guard !Task.isCancelled, let self, self.playbackRequest == playbackID,
@@ -690,6 +810,8 @@ final class AppStore {
     }
 
     private func detachPlayback() {
+        lyricRequest?.cancel(); lyricRequest = nil
+        isLoadingLyrics = false
         restoredQualityLookup?.cancel(); restoredQualityLookup = nil
         spatialInspection?.cancel()
         availableAudioQualities = []
@@ -709,11 +831,17 @@ final class AppStore {
             return
         }
         widgetPublisher.update(title: track.title, artist: track.artist, position: player.position,
-                               duration: player.duration, isPlaying: player.isPlaying)
+                               duration: player.duration, isPlaying: player.isPlaying,
+                               lyrics: player.lyrics, lyricsRevision: player.lyricsRevision)
         let now = ContinuousClock.now
         if !immediately, let lastBookmarkWrite, now - lastBookmarkWrite < .seconds(5) { return }
         let mark = PlaybackBookmark(owner: owner, track: track, queue: player.queue, position: player.position, duration: player.duration)
-        if (try? bookmarks.write(mark)) != nil { lastBookmarkWrite = now }
+        if immediately {
+            guard (try? bookmarks.write(mark)) != nil else { return }
+        } else {
+            bookmarks.writeWhilePlaying(mark)
+        }
+        lastBookmarkWrite = now
     }
 
     private var historyKey: String { isDemo ? "demoRecent" : "recent-\(profile?.id ?? "unknown")" }

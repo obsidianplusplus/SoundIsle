@@ -131,24 +131,26 @@ final class QQMusicClient {
         return HomeResponse(playlists: playlists, tracks: remember(songs.array("tracks")))
     }
 
-    func playlists() async throws -> PlaylistsResponse {
+    func playlists(page: Int = 1) async throws -> PlaylistsResponse {
         let auth = try requireCredential()
-        let created = try await cgi(module: "music.musicasset.PlaylistBaseRead", method: "GetPlaylistByUin",
-                                     param: ["uin": auth.musicID])
-        let owned = created.array("v_playlist")
-        ownedRecords = Dictionary(owned.map { ($0.string("tid").nonempty ?? $0.string("id"), $0) }, uniquingKeysWith: { _, new in new })
-        var result = owned.map { makePlaylist($0, owned: true) }
-        var seen = Set(result.map(\.id))
-        for page in 0..<20 {
-            let favourite = try await cgi(module: "music.musicasset.PlaylistFavRead", method: "CgiGetPlaylistFavInfo",
-                param: ["uin": auth.encryptUIN, "offset": page * 100, "size": 100])
-            for item in favourite.array("v_list") {
-                let playlist = makePlaylist(item)
-                if seen.insert(playlist.id).inserted { result.append(playlist) }
-            }
-            if favourite.int("hasmore") == 0 { break }
+        var result: [MusicPlaylist] = []
+        if page == 1 {
+            let created = try await cgi(module: "music.musicasset.PlaylistBaseRead", method: "GetPlaylistByUin",
+                param: ["uin": auth.musicID])
+            let owned = created.array("v_playlist")
+            ownedRecords = Dictionary(owned.map { ($0.string("tid").nonempty ?? $0.string("id"), $0) }, uniquingKeysWith: { _, new in new })
+            result = owned.map { makePlaylist($0, owned: true) }
         }
-        return PlaylistsResponse(playlists: result)
+        let favourite = try await cgi(module: "music.musicasset.PlaylistFavRead", method: "CgiGetPlaylistFavInfo",
+            param: ["uin": auth.encryptUIN, "offset": max(0, page - 1) * 100, "size": 100])
+        let items = favourite.array("v_list")
+        var seen = Set(result.map(\.id))
+        for raw in items {
+            let playlist = makePlaylist(raw)
+            if seen.insert(playlist.id).inserted { result.append(playlist) }
+        }
+        let next = favourite.int("hasmore") != 0 && !items.isEmpty ? page + 1 : nil
+        return PlaylistsResponse(playlists: result, nextPage: next)
     }
 
     func playlist(id: String, page: Int = 1) async throws -> PlaylistResponse {

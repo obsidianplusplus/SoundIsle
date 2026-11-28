@@ -182,9 +182,9 @@ struct PhoneLoginView: View {
                 Image(systemName: acceptedTerms ? "checkmark.circle.fill" : "circle")
                     .font(.title3)
                     .foregroundStyle(acceptedTerms ? theme.accent : Color.secondary)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 44, height: 44)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(IsleHoverButtonStyle(shape: Circle()))
             .accessibilityLabel("同意 QQ 音乐用户协议与隐私政策")
             .accessibilityValue(acceptedTerms ? "已同意" : "未同意")
             .accessibilityIdentifier("login.agreement")
@@ -226,10 +226,8 @@ struct SettingsView: View {
     @Environment(\.soundIsleTheme) private var theme
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
-    private var isOnlineTrack: Bool { !store.isLocalPlayback && store.player.currentTrack != nil }
 
     var body: some View {
-        @Bindable var player = store.player
         NavigationStack {
             Form {
                 Section {
@@ -246,46 +244,20 @@ struct SettingsView: View {
                     }
                     .padding(.vertical, 8)
                 }
-                Section("播放") {
-                    if store.qualityChoices.isEmpty {
-                        LabeledContent("本曲音质", value: store.isLookingUpQualities ? "正在识别" : "暂无可选音源")
-                    } else {
-                        Picker(isOnlineTrack ? "本曲音质" : "在线音质偏好", selection: Binding(
-                            get: { store.selectedAudioQuality ?? store.preferredAudioQuality },
-                            set: { quality in Task { await store.changeAudioQuality(to: quality) } }
-                        )) {
-                            ForEach(store.qualityChoices) { quality in
-                                Text(quality.title).tag(quality)
-                            }
-                        }
-                        .disabled(store.isChangingAudioQuality || store.isResolvingPlayback)
-                        .accessibilityIdentifier("settings.audioQuality")
-                    }
-                    if store.isChangingAudioQuality {
-                        HStack(spacing: 10) {
-                            ProgressView().controlSize(.small)
-                            Text("正在切换音质").font(.caption).foregroundStyle(.secondary)
-                        }
-                    } else if isOnlineTrack {
-                        LabeledContent("当前音源", value: store.player.qualityLabel)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Text(store.isLocalPlayback ? "为在线音乐保存音质偏好，体验音频保持原有音质。" : "播放时只列出当前账号可用的音源。空间音频会在设备识别音轨后出现。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    HStack(spacing: 14) {
-                        Image(systemName: "speaker.wave.2")
-                        Slider(value: $player.volume, in: 0...1)
-                            .accessibilityLabel("播放音量")
-                            .tint(theme.accent)
-                    }
-                    Toggle("随机播放", isOn: $player.shuffle)
-                    Picker("循环方式", selection: $player.repeatMode) {
-                        ForEach(RepeatMode.allCases, id: \.self) { mode in
-                            Text(mode.title).tag(mode)
+                Section {
+                    Picker("优先播放音质", selection: Binding(
+                        get: { store.preferredAudioQuality },
+                        set: { store.setPreferredAudioQuality($0) }
+                    )) {
+                        ForEach(AudioQuality.allCases) { quality in
+                            Text(quality.title).tag(quality)
                         }
                     }
+                    .accessibilityIdentifier("settings.audioQuality")
+                } header: {
+                    Text("播放偏好")
+                } footer: {
+                    Text("从下一首在线歌曲起生效。没有首选音源时，会自动选择本曲可用的音质。")
                 }
                 Section("主题颜色") {
                     ThemePalettePicker(selection: Binding(
@@ -293,6 +265,7 @@ struct SettingsView: View {
                         set: { store.theme = $0 }
                     ))
                 }
+                LyricColorsSection()
                 Section("账户") {
                     LabeledContent("当前身份", value: store.isAuthenticated ? store.nickname : "体验访客")
                     if let membership = store.profile?.membership, !membership.isEmpty {

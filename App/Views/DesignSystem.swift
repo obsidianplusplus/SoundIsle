@@ -1,5 +1,31 @@
 import SwiftUI
 
+/// Keep gaze feedback and the tap target on the same visible surface.
+struct IsleHoverButtonStyle<S: Shape>: ButtonStyle {
+    let shape: S
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .contentShape([.interaction, .hoverEffect, .contextMenuPreview], shape)
+            .hoverEffect(.highlight)
+            .opacity(configuration.isPressed ? 0.82 : 1)
+    }
+}
+
+enum TrackListSource {
+    case recommended, search, playlist, liked, recent
+
+    func tracks(in store: AppStore) -> [Track] {
+        switch self {
+        case .recommended: store.recommendedTracks
+        case .search: store.searchResults
+        case .playlist: store.playlistTracks
+        case .liked: store.likedTracks
+        case .recent: store.recentTracks
+        }
+    }
+}
+
 extension Color {
     static let isleSoftText = Color.primary.opacity(0.62)
 }
@@ -40,26 +66,55 @@ struct AlbumArtwork: View {
     var url: URL? = nil
     var palette: String = "mint"
     var cornerRadius: CGFloat = 18
+    var isThumbnail = false
 
     var body: some View {
         Group {
-            if let url {
-                AsyncImage(url: url) { image in
-                    image.resizable().scaledToFill()
-                } placeholder: {
-                    generatedArtwork
+            if let thumbnailURL {
+                AsyncImage(url: thumbnailURL) { phase in
+                    if let image = phase.image { image.resizable().scaledToFill() }
+                    else if phase.error != nil { fullArtwork }
+                    else { placeholder }
                 }
             } else {
-                generatedArtwork
+                fullArtwork
             }
         }
-        .clipped()
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .strokeBorder(.white.opacity(0.12), lineWidth: 1)
         }
         .accessibilityHidden(true)
+    }
+
+    /// QQ Music publishes a 150px variant of its album covers; the full-size
+    /// image remains available when an album has no thumbnail on the CDN.
+    private var thumbnailURL: URL? {
+        guard isThumbnail, let url, url.scheme == "https", url.host == "y.gtimg.cn",
+              url.query == nil, url.path.hasPrefix("/music/photo_new/T002R800x800M000"),
+              url.pathExtension == "jpg" else { return nil }
+        let filename = url.lastPathComponent.replacingOccurrences(of: "T002R800x800M000", with: "T002R150x150M000")
+        return url.deletingLastPathComponent().appendingPathComponent(filename)
+    }
+
+    @ViewBuilder private var fullArtwork: some View {
+        if let url {
+            AsyncImage(url: url) { image in image.resizable().scaledToFill() } placeholder: { placeholder }
+        } else {
+            placeholder
+        }
+    }
+
+    @ViewBuilder private var placeholder: some View {
+        if isThumbnail {
+            let colors = ArtworkPalette(palette)
+            LinearGradient(colors: [colors.light, colors.middle, colors.dark],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+                .overlay { Image(systemName: colors.symbol).foregroundStyle(.white.opacity(0.8)) }
+        } else {
+            generatedArtwork
+        }
     }
 
     private var generatedArtwork: some View {
@@ -133,9 +188,9 @@ struct SectionHeading: View {
                     }
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8).padding(.vertical, 5)
                 }
-                .buttonStyle(.plain)
-                .hoverEffect()
+                .buttonStyle(IsleHoverButtonStyle(shape: Capsule()))
             }
         }
     }
@@ -184,19 +239,22 @@ struct TrackRow: View {
     @Environment(AppStore.self) private var store
     var track: Track
     var index: Int? = nil
-    var context: [Track] = []
+    var source: TrackListSource
     var playlist: MusicPlaylist? = nil
     private var isCurrent: Bool { store.player.currentTrack?.id == track.id }
 
     var body: some View {
         HStack(spacing: 14) {
             Button {
-                Task { await store.play(track, context: context) }
+                Task { await store.play(track, context: source.tracks(in: store)) }
             } label: {
                 trackContent
             }
-            .buttonStyle(.plain)
-            .hoverEffect()
+            .buttonStyle(IsleHoverButtonStyle(shape: RoundedRectangle(cornerRadius: 10)))
+            .contextMenu {
+                Button("播放", systemImage: "play") { Task { await store.play(track, context: source.tracks(in: store)) } }
+                trackActions
+            }
             .accessibilityLabel("播放，\(track.title)，\(track.artist)")
             .accessibilityIdentifier("track.play.\(track.id)")
             .accessibilityValue(track.requiresVIP ? "需要会员权益" : "标准曲目")
@@ -213,32 +271,29 @@ struct TrackRow: View {
                     .foregroundStyle(store.isLiked(track) ? theme.accent : Color.secondary)
                     .frame(width: 42, height: 42)
             }
-            .buttonStyle(.plain)
-            .hoverEffect()
+            .buttonStyle(IsleHoverButtonStyle(shape: Circle()))
             .accessibilityLabel(store.isLiked(track) ? "取消喜欢 \(track.title)" : "喜欢 \(track.title)")
             .accessibilityIdentifier("track.like.\(track.id)")
             Menu {
                 trackActions
             } label: {
-                Image(systemName: "ellipsis").frame(width: 38, height: 42)
+                Image(systemName: "ellipsis").frame(width: 42, height: 42)
+                    .contentShape([.interaction, .hoverEffect], Circle())
             }
             .menuStyle(.borderlessButton)
+            .buttonBorderShape(.circle)
             .accessibilityLabel("\(track.title)的更多操作")
             .accessibilityIdentifier("track.more.\(track.id)")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(isCurrent ? theme.accent.opacity(0.10) : .clear, in: RoundedRectangle(cornerRadius: 14))
-        .contextMenu {
-            Button("播放", systemImage: "play") { Task { await store.play(track, context: context) } }
-            trackActions
-        }
     }
 
     @ViewBuilder private var trackActions: some View {
         Button("加入播放队列", systemImage: "text.badge.plus") { store.player.enqueue(track) }
         Button(store.isLiked(track) ? "取消喜欢" : "我喜欢", systemImage: "heart") { store.toggleLike(track) }
-        let ownedPlaylists = store.playlists.filter(\.isOwned)
+        let ownedPlaylists = store.ownedPlaylists
         if !ownedPlaylists.isEmpty {
             Menu("添加到歌单", systemImage: "music.note.list") {
                 ForEach(ownedPlaylists) { target in
@@ -266,7 +321,7 @@ struct TrackRow: View {
                 .font(.caption.monospacedDigit())
                 .frame(width: 24)
             }
-            AlbumArtwork(url: track.artworkURL, palette: track.palette, cornerRadius: 9)
+            AlbumArtwork(url: track.artworkURL, palette: track.palette, cornerRadius: 9, isThumbnail: true)
                 .frame(width: 48, height: 48)
             VStack(alignment: .leading, spacing: 5) {
                 Text(track.title).font(.body.weight(.medium)).foregroundStyle(isCurrent ? theme.accent : Color.primary).lineLimit(1)
@@ -274,6 +329,6 @@ struct TrackRow: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .contentShape(Rectangle())
+
     }
 }

@@ -52,11 +52,11 @@ struct NowPlayingBar: View {
         Button {
             store.showNowPlaying = true
         } label: {
-            AlbumArtwork(url: store.player.currentTrack?.artworkURL, palette: store.player.currentTrack?.palette ?? "mint")
+            AlbumArtwork(url: store.player.currentTrack?.artworkURL, palette: store.player.currentTrack?.palette ?? "mint", cornerRadius: 13)
                 .frame(width: 62, height: 62)
-                .clipShape(RoundedRectangle(cornerRadius: 13))
+
         }
-        .buttonStyle(.plain)
+        .buttonStyle(IsleHoverButtonStyle(shape: RoundedRectangle(cornerRadius: 13)))
         .accessibilityLabel("打开当前播放")
     }
 
@@ -72,19 +72,29 @@ struct NowPlayingBar: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 if store.player.currentTrack != nil {
-                    AudioQualityMenu(compact: true)
+                    AudioQualityMenu(inPlaybackBar: true)
                         .fixedSize()
                 }
             }
             if store.player.currentTrack != nil {
-                ProgressView(value: min(store.player.position, max(1, store.player.duration)), total: max(1, store.player.duration))
-                    .tint(theme.accent)
-                    .frame(maxWidth: 245)
-                    .accessibilityLabel("播放进度")
-                    .accessibilityValue("\(DurationText.format(store.player.position))，共 \(DurationText.format(store.player.duration))")
+                MiniPlaybackProgress()
             }
         }
         .frame(width: 270, alignment: .leading)
+    }
+}
+
+private struct MiniPlaybackProgress: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.soundIsleTheme) private var theme
+
+    var body: some View {
+        let player = store.player
+        ProgressView(value: min(player.position, max(1, player.duration)), total: max(1, player.duration))
+            .tint(theme.accent)
+            .frame(maxWidth: 245)
+            .accessibilityLabel("播放进度")
+            .accessibilityValue("\(DurationText.format(player.position))，共 \(DurationText.format(player.duration))")
     }
 }
 
@@ -119,10 +129,9 @@ private struct TransportControls: View {
                 .frame(width: compact ? 46 : 68, height: compact ? 46 : 68)
                 .foregroundStyle(theme.onAccent)
                 .background(theme.accent, in: Circle())
-                .contentShape(Circle())
+
             }
-            .buttonStyle(.plain)
-            .hoverEffect()
+            .buttonStyle(IsleHoverButtonStyle(shape: Circle()))
             .accessibilityLabel(store.player.isLoading ? "停止加载" : (store.player.isPlaying ? "暂停" : "播放"))
             .accessibilityIdentifier("player.playPause")
             .disabled(store.player.currentTrack == nil)
@@ -186,9 +195,8 @@ struct NowPlayingView: View {
     private func playingContent(_ track: Track) -> some View {
         HStack(spacing: 44) {
             VStack(spacing: 22) {
-                AlbumArtwork(url: track.artworkURL, palette: track.palette)
+                AlbumArtwork(url: track.artworkURL, palette: track.palette, cornerRadius: 28)
                     .frame(width: 290, height: 290)
-                    .clipShape(RoundedRectangle(cornerRadius: 28))
                     .shadow(color: .black.opacity(0.2), radius: 25, y: 16)
                 trackTitle(track)
                 PlaybackTimeline()
@@ -306,7 +314,7 @@ private struct VolumeControl: View {
 private struct AudioQualityMenu: View {
     @Environment(AppStore.self) private var store
     @Environment(\.soundIsleTheme) private var theme
-    var compact = false
+    var inPlaybackBar = false
 
     private var displayedTitle: String {
         if store.isLocalPlayback { return "本机音频" }
@@ -341,24 +349,26 @@ private struct AudioQualityMenu: View {
                 }
             }
         } label: {
-            HStack(spacing: compact ? 4 : 6) {
+            HStack(spacing: 5) {
+                Text(displayedTitle)
+                    .lineLimit(1)
                 if store.isChangingAudioQuality {
                     ProgressView().controlSize(.mini)
-                } else if !compact {
-                    Image(systemName: "waveform.path")
+                } else {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
                 }
-                Text(displayedTitle)
-                if compact { Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)) }
             }
-            .font(compact ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
+            .font(.system(size: 14, weight: .semibold))
             .foregroundStyle(theme.onAccent)
-            .padding(.horizontal, compact ? 9 : 13)
-            .padding(.vertical, compact ? 4 : 7)
+            .padding(.horizontal, 11)
+            .frame(minHeight: 32)
             .background(theme.accent, in: Capsule())
+
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(IsleHoverButtonStyle(shape: Capsule()))
         .accessibilityLabel(store.isLocalPlayback ? "本机体验音频" : "播放音质，\(store.player.qualityLabel)")
-        .accessibilityIdentifier(compact ? "player.quality.compact" : "player.quality")
+        .accessibilityIdentifier(inPlaybackBar ? "player.quality.compact" : "player.quality")
     }
 
 }
@@ -368,9 +378,10 @@ private struct LyricsPanel: View {
     @Environment(\.soundIsleTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var followsPlayback = true
+    private var colors = LyricColorPreferences()
 
     private var activeID: Double? {
-        store.player.lyrics.last(where: { $0.time <= store.player.position })?.id
+        store.player.activeLyricID
     }
 
     // Position, scale and emphasis share one transition so a line hands off as a unit.
@@ -403,12 +414,13 @@ private struct LyricsPanel: View {
         GeometryReader { geometry in
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
+                    LazyVStack(alignment: .leading, spacing: 14) {
                         let lines = store.player.lyrics
                         let current = activeID
+                        let palette = colors.palette
                         ForEach(lines.enumerated(), id: \.element.id) { index, line in
                             let end = index + 1 < lines.count ? lines[index + 1].time : store.player.duration
-                            LyricRow(line: line, end: end, isActive: line.id == current, motion: lineMotion) {
+                            LyricRow(line: line, end: end, isActive: line.id == current, palette: palette, motion: lineMotion) {
                                 followsPlayback = true
                                 store.player.seek(to: line.time)
                                 center(line.id, using: proxy, animated: !reduceMotion)
@@ -437,7 +449,7 @@ private struct LyricsPanel: View {
                     center(value ?? store.player.lyrics.first?.id, using: proxy,
                            animated: previous != nil && previous != value && !reduceMotion)
                 }
-                .onChange(of: store.player.lyrics.count) { _, _ in
+                .onChange(of: store.player.lyricsRevision) { _, _ in
                     guard followsPlayback else { return }
                     center(activeID ?? store.player.lyrics.first?.id, using: proxy, animated: false)
                 }
@@ -452,13 +464,14 @@ private struct LyricsPanel: View {
                                 followsPlayback = true
                                 center(activeID ?? store.player.lyrics.first?.id, using: proxy, animated: !reduceMotion)
                             } label: {
-                                Label("回到当前歌词", systemImage: "arrow.uturn.backward")
-                                    .labelStyle(.iconOnly)
-                                    .font(.caption.weight(.semibold))
+                                Image(systemName: "arrow.uturn.backward")
+                                    .font(.body.weight(.semibold))
                                     .foregroundStyle(theme.onAccent)
+                                    .frame(width: 44, height: 44)
+                                    .background(theme.accent, in: Circle())
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(theme.accent)
+                            .buttonStyle(IsleHoverButtonStyle(shape: Circle()))
+                            .accessibilityLabel("回到当前歌词")
                             .accessibilityIdentifier("lyrics.follow")
                             .transition(.opacity)
                         }
@@ -482,52 +495,44 @@ private struct LyricsPanel: View {
 }
 
 private struct LyricRow: View {
-    @Environment(\.soundIsleTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let line: LyricLine
     let end: Double
     let isActive: Bool
+    let palette: LyricPalette
     let motion: Animation
     let select: () -> Void
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         Button(action: select) {
-            HStack(alignment: .center, spacing: 12) {
-                Capsule()
-                    .fill(theme.accent)
-                    .frame(width: 3, height: 26)
-                    .opacity(isActive ? 1 : 0)
-                VStack(alignment: .leading, spacing: 10) {
-                    // Reserve the larger layout for every row. Scaling preserves wrapping and
-                    // keeps adjacent lines from jumping when the active lyric changes.
-                    Group {
-                        if isActive {
-                            KaraokeText(line: line, end: end)
-                        } else {
-                            Text(verbatim: line.text)
-                        }
-                    }
-                        .font(.system(size: 32, weight: .semibold))
-                        .lineSpacing(6)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let translation = line.translation, !translation.isEmpty {
-                        Text(translation)
-                            .font(.system(size: 17, weight: .medium))
-                            .lineSpacing(4)
-                            .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 8) {
+                Group {
+                    if isActive {
+                        KaraokeText(line: line, end: end, palette: palette)
+                    } else {
+                        Text(verbatim: line.text).foregroundStyle(palette.inactive)
                     }
                 }
-                .foregroundStyle(.primary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .scaleEffect(isActive ? 1 : 0.82, anchor: .leading)
-                .opacity(isActive ? 1 : 0.48)
+                .font(.system(size: 32, weight: .semibold))
+                .lineSpacing(6)
+                .fixedSize(horizontal: false, vertical: true)
+
+                if let translation = line.translation, !translation.isEmpty {
+                    Text(verbatim: translation)
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(isActive ? palette.pending : palette.inactive)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
+            // Reserve the same layout on either side of a line change.
+            .scaleEffect(isActive ? 1 : 0.82, anchor: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.vertical, 12)
-            .contentShape(Rectangle())
+            .padding(.horizontal, 8)
+            .padding(.vertical, 10)
             .animation(reduceMotion ? nil : motion, value: isActive)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(IsleHoverButtonStyle(shape: shape))
         .accessibilityLabel("\(line.text)，跳转到 \(DurationText.format(line.time))")
         .accessibilityValue(isActive ? "当前歌词" : "")
         .accessibilityAddTraits(isActive ? .isSelected : [])
@@ -535,41 +540,22 @@ private struct LyricRow: View {
     }
 }
 
-/// Only the active row samples the clock. Text remains a single paragraph for wrapping,
-/// bidirectional layout, and accessibility while the color boundary moves through it.
+/// Only the visible, active row samples the precise player clock.
 private struct KaraokeText: View {
     @Environment(AppStore.self) private var store
-    @Environment(\.soundIsleTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let line: LyricLine
     let end: Double
+    let palette: LyricPalette
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 24, paused: !store.player.isPlaying || reduceMotion)) { _ in
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !store.player.isPlaying || reduceMotion)) { _ in
             let position = reduceMotion ? store.player.position : store.player.lyricPlaybackPosition
             let highlight = line.highlight(at: position, endingAt: end)
-            Text(styled(highlight))
+            KaraokePhrase(text: line.text, highlight: highlight, playing: palette.playing,
+                          pending: palette.pending, reduceMotion: reduceMotion)
         }
         .accessibilityHidden(true)
-    }
-
-    private func styled(_ highlight: LyricHighlight) -> AttributedString {
-        let boundary = line.text.index(line.text.startIndex, offsetBy: highlight.completed,
-                                       limitedBy: line.text.endIndex) ?? line.text.endIndex
-        var sung = AttributedString(line.text[..<boundary])
-        sung.foregroundColor = theme.accent
-
-        var remaining = line.text[boundary...]
-        if highlight.hasCurrent, let character = remaining.first {
-            var current = AttributedString(String(character))
-            current.foregroundColor = .white
-            current.underlineStyle = .single
-            sung += current
-            remaining = remaining.dropFirst()
-        }
-        var upcoming = AttributedString(remaining)
-        upcoming.foregroundColor = .white.opacity(0.68)
-        return sung + upcoming
     }
 }
 
@@ -617,9 +603,8 @@ private struct QueueTrackRow: View {
                 store.player.playQueued(track)
             } label: {
                 HStack(spacing: 14) {
-                    AlbumArtwork(url: track.artworkURL, palette: track.palette)
+                    AlbumArtwork(url: track.artworkURL, palette: track.palette, cornerRadius: 10)
                         .frame(width: 48, height: 48)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
                     VStack(alignment: .leading, spacing: 5) {
                         Text(track.title).font(.subheadline.weight(.medium)).foregroundStyle(isCurrent ? theme.accent : .primary).lineLimit(1)
                         Text(track.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -630,9 +615,8 @@ private struct QueueTrackRow: View {
                     }
                     Text(track.durationLabel).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(IsleHoverButtonStyle(shape: RoundedRectangle(cornerRadius: 12)))
             .accessibilityLabel("播放 \(track.title)，\(track.artist)")
             .accessibilityIdentifier("queue.track.\(track.id)")
             Button {

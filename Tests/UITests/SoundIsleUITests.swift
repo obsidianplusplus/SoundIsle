@@ -51,6 +51,10 @@ nonisolated final class SoundIsleUITests: XCTestCase {
     @MainActor func testThemeQualityPreferencesAndLyricFollowing() {
         let app = launchDemo()
         app.buttons["播放与账号设置"].firstMatch.tap()
+        let qualityPreference = app.buttons["settings.audioQuality"].firstMatch
+        XCTAssertTrue(qualityPreference.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.sliders["播放音量"].exists)
+        XCTAssertFalse(app.switches["随机播放"].exists)
         let violet = app.buttons["settings.theme.violet"]
         XCTAssertTrue(violet.waitForExistence(timeout: 8))
         let settingsScroll = app.collectionViews.firstMatch
@@ -59,6 +63,11 @@ nonisolated final class SoundIsleUITests: XCTestCase {
         XCTAssertTrue(violet.isHittable)
         violet.tap()
         XCTAssertEqual(violet.value as? String, "已选中")
+        let pendingColor = app.descendants(matching: .any)["settings.lyrics.pendingColor"].firstMatch
+        for _ in 0..<4 where !pendingColor.isHittable { settingsScroll.swipeUp(velocity: .slow) }
+        XCTAssertTrue(pendingColor.exists)
+        XCTAssertTrue(app.descendants(matching: .any)["settings.lyrics.inactiveColor"].firstMatch.exists)
+        XCTAssertTrue(app.descendants(matching: .any)["settings.lyrics.playingColor"].firstMatch.exists)
         capture(app, "08-主题颜色")
         app.buttons["完成"].firstMatch.tap()
 

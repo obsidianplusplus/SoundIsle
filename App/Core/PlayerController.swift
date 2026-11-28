@@ -8,11 +8,19 @@ final class PlayerController {
     private(set) var queue: [Track] = []
     private(set) var isPlaying = false
     private(set) var isLoading = false
-    private(set) var position: Double = 0
+    private(set) var position: Double = 0 { didSet { selectLyric(at: position) } }
     private(set) var duration: Double = 0
     private(set) var actualQuality: AudioQuality?
     private(set) var qualityLabel = "音质"
-    var lyrics: [LyricLine] = []
+    private(set) var activeLyricID: Double?
+    private(set) var lyricsRevision: UInt64 = 0
+    var lyrics: [LyricLine] = [] {
+        didSet {
+            lyricsRevision &+= 1
+            selectLyric(at: position)
+            updateLyricBoundaries()
+        }
+    }
 
     /// The active lyric can sample the media clock between ordinary progress updates.
     var lyricPlaybackPosition: Double {
@@ -25,11 +33,13 @@ final class PlayerController {
     var shuffle = false
     var repeatMode: RepeatMode = .all
     var errorMessage: String?
-    @ObservationIgnored var onSelect: ((Track) -> Void)?
-    @ObservationIgnored var onReload: ((Track) -> Void)?
+    @ObservationIgnored var onSelect: ((Track) -> Task<Void, Never>?)?
+    @ObservationIgnored var onReload: ((Track) -> Task<Void, Never>?)?
     @ObservationIgnored var onPlaybackChanged: ((_ immediate: Bool) -> Void)?
     @ObservationIgnored private let engine = AVPlayer()
+    @ObservationIgnored private var lastSystemClockUpdate: ContinuousClock.Instant?
     @ObservationIgnored private var timeObserver: Any?
+    @ObservationIgnored private var lyricBoundaryObserver: Any?
     @ObservationIgnored private var statusObserver: NSKeyValueObservation?
     @ObservationIgnored private var itemObserver: NSKeyValueObservation?
     @ObservationIgnored private var endObserver: NSObjectProtocol?
@@ -58,6 +68,24 @@ final class PlayerController {
     }
 #endif
 
+    private func selectLyric(at seconds: Double) {
+        let id = LyricLine.activeIndex(in: lyrics, at: seconds).map { lyrics[$0].id }
+        if id != activeLyricID { activeLyricID = id }
+    }
+
+    private func updateLyricBoundaries() {
+        if let lyricBoundaryObserver { engine.removeTimeObserver(lyricBoundaryObserver) }
+        lyricBoundaryObserver = nil
+        guard !lyrics.isEmpty, engine.currentItem != nil else { return }
+        let times = lyrics.map { NSValue(time: CMTime(seconds: $0.time, preferredTimescale: 1_000)) }
+        lyricBoundaryObserver = engine.addBoundaryTimeObserver(forTimes: times, queue: .main) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.selectLyric(at: self.lyricPlaybackPosition)
+            }
+        }
+    }
+
     init() {
         engine.volume = volume
         timeObserver = engine.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] _ in
@@ -66,7 +94,7 @@ final class PlayerController {
                 let seconds = self.engine.currentTime().seconds
                 self.position = self.pendingResumePosition ?? (seconds.isFinite ? max(0, seconds) : 0)
                 if let value = self.engine.currentItem?.duration.seconds, value.isFinite, value > 0 { self.duration = value }
-                self.updateNowPlaying()
+                self.updateNowPlaying(periodic: true)
                 self.onPlaybackChanged?(false)
             }
         }
@@ -76,6 +104,7 @@ final class PlayerController {
                 self.isPlaying = self.engine.timeControlStatus == .playing
                 self.isLoading = self.playbackRequested && (self.engine.timeControlStatus == .waitingToPlayAtSpecifiedRate || self.isResolvingSource || self.pendingResumePosition != nil)
                 self.onPlaybackChanged?(true)
+                self.updateNowPlaying()
                 self.recordPlaybackEvent("time-control")
                 if self.isPlaying { self.sourceWatchdog?.cancel() }
                 else if self.playbackRequested, !self.isInterrupted, self.engine.timeControlStatus == .waitingToPlayAtSpecifiedRate,
@@ -151,6 +180,7 @@ final class PlayerController {
     isolated deinit {
         sourceWatchdog?.cancel()
         if let timeObserver { engine.removeTimeObserver(timeObserver) }
+        if let lyricBoundaryObserver { engine.removeTimeObserver(lyricBoundaryObserver) }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         if let interruptionObserver { NotificationCenter.default.removeObserver(interruptionObserver) }
         if let resumptionObserver { NotificationCenter.default.removeObserver(resumptionObserver) }
@@ -296,41 +326,48 @@ final class PlayerController {
             resumePlayback()
         }
     }
-    private func pausePlayback() {
+    func pausePlayback() {
         playbackRequested = false; shouldResume = false; sourceWatchdog?.cancel()
         engine.pause(); isPlaying = false; isLoading = false
         updateNowPlaying()
         onPlaybackChanged?(true)
     }
-    private func resumePlayback() {
-        guard currentTrack != nil else { return }
+    @discardableResult func resumePlayback() -> Task<Void, Never>? {
+        guard let currentTrack else { return nil }
+        if duration > 0, position >= duration, pendingResumePosition == nil {
+            // Playing again at the end of a stopped queue restarts the last item.
+            seek(to: 0)
+        }
         playbackRequested = true; shouldResume = false; isInterrupted = false
-        if isResolvingSource { isLoading = true; return }
+        if isResolvingSource { isLoading = true; return nil }
         if errorMessage != nil || engine.currentItem == nil || engine.currentItem?.status == .failed {
             isResolvingSource = true; isLoading = true
-            if let currentTrack { onReload?(currentTrack) }
-            return
+            return onReload?(currentTrack)
         }
         do {
             try AVAudioSession.sharedInstance().setActive(true); isInterrupted = false
-            if pendingResumePosition != nil { isLoading = true; return }
+            if pendingResumePosition != nil { isLoading = true; return nil }
             engine.play()
             if let item = engine.currentItem { startSourceWatchdog(generation: sourceGeneration, item: ObjectIdentifier(item)) }
         }
         catch { fail(error.localizedDescription) }
+        return nil
     }
-    func next() { advance(automatically: false) }
-    func previous() {
-        if position > 3 { seek(to: 0); return }
-        guard let currentTrack, let index = queue.firstIndex(where: { $0.id == currentTrack.id }), !queue.isEmpty else { return }
-        onSelect?(queue[(index - 1 + queue.count) % queue.count])
+    @discardableResult func next() -> Task<Void, Never>? { advance(automatically: false) }
+
+    @discardableResult func previous() -> Task<Void, Never>? {
+        if position > 3 { seek(to: 0); return nil }
+        guard let currentTrack, let index = queue.firstIndex(where: { $0.id == currentTrack.id }) else { return nil }
+        return onSelect?(queue[(index - 1 + queue.count) % queue.count])
     }
-    private func advance(automatically: Bool) {
-        guard let currentTrack, let index = queue.firstIndex(where: { $0.id == currentTrack.id }), !queue.isEmpty else { return }
-        if shuffle, let next = queue.filter({ $0.id != currentTrack.id }).randomElement() { onSelect?(next); return }
-        if index + 1 < queue.count { onSelect?(queue[index + 1]) }
-        else if repeatMode == .all || !automatically { onSelect?(queue[0]) }
-        else { engine.pause(); isPlaying = false; playbackRequested = false }
+    @discardableResult private func advance(automatically: Bool) -> Task<Void, Never>? {
+        guard let currentTrack, let index = queue.firstIndex(where: { $0.id == currentTrack.id }) else { return nil }
+        if shuffle, let next = queue.filter({ $0.id != currentTrack.id }).randomElement() { return onSelect?(next) }
+        if index + 1 < queue.count { return onSelect?(queue[index + 1]) }
+        if repeatMode == .all || !automatically { return onSelect?(queue[0]) }
+        position = duration
+        pausePlayback()
+        return nil
     }
     func seek(to seconds: Double) {
         guard seconds.isFinite else { return }
@@ -351,11 +388,11 @@ final class PlayerController {
         queue.append(track)
         onPlaybackChanged?(true)
     }
-    func playQueued(_ track: Track) { onSelect?(track) }
+    func playQueued(_ track: Track) { _ = onSelect?(track) }
     func removeFromQueue(id: String) {
         queue.removeAll { $0.id == id }
         onPlaybackChanged?(true)
-        if currentTrack?.id == id { if let next = queue.first { onSelect?(next) } else { stop() } }
+        if currentTrack?.id == id { if let next = queue.first { _ = onSelect?(next) } else { stop() } }
     }
     func stop() {
         recordPlaybackEvent("playback-stopped")
@@ -377,8 +414,12 @@ final class PlayerController {
         try? Data(diagnosticEvents.joined(separator: "\n").utf8).write(to: folder.appendingPathComponent("playback-events.txt"), options: .atomic)
 #endif
     }
-    private func updateNowPlaying() {
+    private func updateNowPlaying(periodic: Bool = false) {
         guard let track = currentTrack else { return }
+        // Control Center extrapolates elapsed time from the published playback rate.
+        let now = ContinuousClock.now
+        if periodic, let lastSystemClockUpdate, now - lastSystemClockUpdate < .seconds(15) { return }
+        lastSystemClockUpdate = now
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.artist, MPMediaItemPropertyAlbumTitle: track.album,
             MPMediaItemPropertyPlaybackDuration: duration, MPNowPlayingInfoPropertyElapsedPlaybackTime: position,

@@ -37,15 +37,14 @@ struct RootView: View {
                             Text(section.title).font(.body.weight(store.selectedSection == section ? .semibold : .regular))
                             Spacer()
                             if section == .library && !store.playlists.isEmpty {
-                                Text("\(store.playlists.count)").font(.caption).foregroundStyle(.secondary)
+                                Text(store.playlistCountLabel).font(.caption).foregroundStyle(.secondary)
                             }
                         }
                         .padding(.horizontal, 18).padding(.vertical, 15)
                         .foregroundStyle(store.selectedSection == section ? theme.accent : Color.primary.opacity(0.73))
                         .background(store.selectedSection == section ? theme.accent.opacity(0.11) : .clear, in: RoundedRectangle(cornerRadius: 16))
-                        .contentShape(RoundedRectangle(cornerRadius: 16))
                     }
-                    .buttonStyle(.plain).hoverEffect()
+                    .buttonStyle(IsleHoverButtonStyle(shape: RoundedRectangle(cornerRadius: 16)))
                     .accessibilityIdentifier("nav.\(section.rawValue)")
                     .accessibilityAddTraits(store.selectedSection == section ? [.isSelected] : [])
                 }
@@ -80,12 +79,12 @@ struct RootView: View {
                     .padding(12)
                     .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 16))
                 }
-                .buttonStyle(.plain).hoverEffect()
+                .buttonStyle(IsleHoverButtonStyle(shape: RoundedRectangle(cornerRadius: 16)))
                 HStack {
                     Text("QQ 音乐 · 第三方客户端").font(.system(size: 10)).foregroundStyle(.tertiary)
                     Spacer(minLength: 0)
                     Button { store.showSettings = true } label: { Image(systemName: "gearshape").font(.subheadline).frame(width: 32, height: 32) }
-                        .buttonStyle(.plain).hoverEffect().accessibilityLabel("播放与账号设置")
+                        .buttonStyle(IsleHoverButtonStyle(shape: Circle())).accessibilityLabel("播放与账号设置")
                 }
             }
             .padding(.horizontal, 22).padding(.bottom, 22)
@@ -98,7 +97,7 @@ struct RootView: View {
                 Button { store.selectedPlaylist = nil } label: {
                     Image(systemName: "chevron.left").font(.body.weight(.medium)).frame(width: 38, height: 38)
                 }
-                .buttonStyle(.plain).hoverEffect().accessibilityLabel("返回\(store.selectedSection.title)")
+                .buttonStyle(IsleHoverButtonStyle(shape: Circle())).accessibilityLabel("返回\(store.selectedSection.title)")
             }
             Text(store.selectedPlaylist == nil ? store.selectedSection.title : "歌单")
                 .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
@@ -111,11 +110,11 @@ struct RootView: View {
             Button { store.selectedSection = .search; store.selectedPlaylist = nil } label: {
                 Image(systemName: "magnifyingglass").frame(width: 38, height: 38)
             }
-            .buttonStyle(.plain).hoverEffect().accessibilityLabel("搜索音乐")
+            .buttonStyle(IsleHoverButtonStyle(shape: Circle())).accessibilityLabel("搜索音乐")
             Button { store.showSettings = true } label: {
                 Image(systemName: "slider.horizontal.3").frame(width: 38, height: 38)
             }
-            .buttonStyle(.plain).hoverEffect().accessibilityLabel("设置")
+            .buttonStyle(IsleHoverButtonStyle(shape: Circle())).accessibilityLabel("设置")
         }
         .padding(.horizontal, 28).padding(.top, 18).padding(.bottom, 8)
     }
@@ -187,11 +186,12 @@ struct DiscoverView: View {
                         .disabled(store.recommendedTracks.isEmpty)
                         .accessibilityIdentifier("discover.play")
                         if let playlist {
-                            Button { Task { await store.openPlaylist(playlist) } } label: { Image(systemName: "arrow.up.right").frame(width: 40, height: 40) }
-                                .buttonStyle(.plain)
-                                .foregroundStyle(.white)
-                                .background(.white.opacity(0.12), in: Circle())
-                                .hoverEffect()
+                            Button { Task { await store.openPlaylist(playlist) } } label: {
+                                Image(systemName: "arrow.up.right").frame(width: 40, height: 40)
+                                    .foregroundStyle(.white)
+                                    .background(.white.opacity(0.12), in: Circle())
+                            }
+                                .buttonStyle(IsleHoverButtonStyle(shape: Circle()))
                                 .accessibilityLabel("打开\(playlist.title)")
                         }
                     }
@@ -232,8 +232,8 @@ struct DiscoverView: View {
     private var tracks: some View {
         VStack(alignment: .leading, spacing: 12) {
             SectionHeading(title: store.isDemo ? "从这一首开始" : "值得一听", subtitle: store.isDemo ? "声屿原创器乐 · 戴上耳机，短暂出走" : "为今天准备的新声音")
-            ForEach(Array(store.recommendedTracks.prefix(6).enumerated()), id: \.element.id) { index, track in
-                TrackRow(track: track, index: index, context: store.recommendedTracks)
+            ForEach(store.recommendedTracks.prefix(6).enumerated(), id: \.element.id) { index, track in
+                TrackRow(track: track, index: index, source: .recommended)
             }
         }
     }
@@ -281,9 +281,11 @@ struct PlaylistCard: View {
                 Text(playlist.title).font(.subheadline.weight(.medium)).foregroundStyle(.primary).lineLimit(1)
                 Text(playlist.subtitle.isEmpty ? playlist.curator : playlist.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
-            .contentShape(RoundedRectangle(cornerRadius: 18))
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 22))
         }
-        .buttonStyle(.plain).hoverEffect()
+        .buttonStyle(IsleHoverButtonStyle(shape: RoundedRectangle(cornerRadius: 22)))
         .accessibilityLabel("歌单，\(playlist.title)，\(playlist.trackCount) 首")
         .accessibilityIdentifier("playlist.\(playlist.id)")
         .contextMenu {
@@ -323,7 +325,7 @@ struct SearchView: View {
                         .accessibilityIdentifier("searchField")
                     if !store.searchQuery.isEmpty {
                         Button { store.searchQuery = ""; store.searchResults = [] } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
-                            .buttonStyle(.plain).accessibilityLabel("清除搜索")
+                            .buttonStyle(IsleHoverButtonStyle(shape: Circle())).accessibilityLabel("清除搜索")
                     }
                     Button("搜索") { searchFocused = false; Task { await store.search() } }
                         .buttonStyle(.borderedProminent).tint(theme.accent).foregroundStyle(theme.onAccent)
@@ -337,8 +339,8 @@ struct SearchView: View {
             .padding(30)
         }
         .task(id: store.searchQuery) {
-            guard !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            do { try await Task.sleep(for: .milliseconds(450)); try Task.checkCancellation(); await store.search() }
+            if store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { await store.search(); return }
+            do { try await Task.sleep(for: .milliseconds(450)); try Task.checkCancellation(); await store.search(ifNeeded: true) }
             catch { }
         }
     }
@@ -351,26 +353,18 @@ struct SearchView: View {
                 Text(store.isDemo ? "试着从这些声音开始" : "灵感，从一个名字开始").font(.headline)
                 HStack(spacing: 12) {
                     ForEach(store.isDemo ? ["潮汐", "夜航", "清晨"] : ["周杰伦", "陈奕迅", "纯音乐"], id: \.self) { word in
-                        Button(word) { store.searchQuery = word; Task { await store.search() } }
+                        Button(word) { store.searchQuery = word }
                             .buttonStyle(.bordered)
                     }
                 }
                 IsleEmptyState(symbol: "waveform.path", title: "下一首好歌，正在等你", message: store.isDemo ? "体验模式可搜索本地原创器乐。登录后搜索 QQ 音乐曲库。" : "输入关键词，在 QQ 音乐曲库中寻找你喜欢的声音。")
             }
-        } else if store.searchResults.isEmpty {
+        } else if store.searchResults.isEmpty && !store.searchPaging.failed {
             IsleEmptyState(symbol: "magnifyingglass", title: "没有找到相关歌曲", message: "试试更短的关键词，或换一个歌手名字。")
         } else {
             VStack(alignment: .leading, spacing: 12) {
                 SectionHeading(title: "歌曲", subtitle: "已找到 \(store.searchResults.count) 首\(store.isDemo ? "体验内容" : "歌曲")")
-                ForEach(Array(store.searchResults.enumerated()), id: \.element.id) { index, track in
-                    TrackRow(track: track, index: index, context: store.searchResults)
-                }
-                if store.searchHasMore {
-                    Button { Task { await store.loadMoreSearch() } } label: {
-                        HStack { Spacer(); if store.isSearching { ProgressView() } else { Text("加载更多") }; Spacer() }
-                    }
-                    .buttonStyle(.bordered).disabled(store.isSearching)
-                }
+                PagedTracks(tracks: store.searchResults, source: .search, paging: store.searchPaging, load: store.loadSearchPage)
             }
         }
     }
@@ -398,12 +392,13 @@ struct LibraryView: View {
     private var filteredPlaylists: [MusicPlaylist] {
         switch filter {
         case .all: store.playlists
-        case .created: store.playlists.filter(\.isOwned)
+        case .created: store.ownedPlaylists
         case .collected: store.playlists.filter { !$0.isOwned }
         }
     }
 
     var body: some View {
+        let displayed = filteredPlaylists
         ScrollView {
             VStack(alignment: .leading, spacing: 26) {
                 HStack(alignment: .bottom) {
@@ -413,7 +408,7 @@ struct LibraryView: View {
                     }
                     Spacer()
                     Button { Task { await store.refreshLibrary() } } label: { Image(systemName: "arrow.clockwise").frame(width: 40, height: 40) }
-                        .buttonStyle(.bordered).accessibilityLabel("刷新我的歌单").disabled(store.isLoading)
+                        .buttonStyle(.bordered).buttonBorderShape(.circle).accessibilityLabel("刷新我的歌单").disabled(store.libraryPaging.isLoading)
                 }
                 HStack(spacing: 16) {
                     collectionCard(title: "我喜欢的音乐", subtitle: "\(store.likedTracks.count)\(store.likesHasMore ? "+" : "") 首心动", symbol: "heart.fill", color: Color(red: 0.91, green: 0.55, blue: 0.57)) { collection = .liked }
@@ -430,21 +425,32 @@ struct LibraryView: View {
                     }
                     .pickerStyle(.segmented).frame(maxWidth: 350)
                 }
-                if store.isLoading && store.playlists.isEmpty {
+                if store.libraryPaging.isLoading && store.playlists.isEmpty {
                     ProgressView("正在同步歌单").frame(maxWidth: .infinity, minHeight: 220)
-                } else if filteredPlaylists.isEmpty {
+                } else if displayed.isEmpty && !store.libraryPaging.failed {
                     IsleEmptyState(symbol: "square.stack", title: "这里还没有歌单", message: store.isDemo ? "当前分类暂无体验歌单，可以切换到全部歌单。" : "在 QQ 音乐创建或收藏歌单后，下拉刷新即可同步。")
                 } else {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 165), spacing: 22)], alignment: .leading, spacing: 26) {
-                        ForEach(filteredPlaylists) { playlist in PlaylistCard(playlist: playlist) }
+                        ForEach(displayed.enumerated(), id: \.element.id) { index, playlist in
+                            PlaylistCard(playlist: playlist)
+                                .background {
+                                    if filter != .created, index >= displayed.count - 6 {
+                                        PageTrigger(page: store.libraryPaging.automaticPage, load: store.loadLibraryPage)
+                                    }
+                                }
+                        }
                     }
+                }
+                if filter != .created || store.libraryPaging.pending?.number == 1 {
+                    PageFooter(paging: store.libraryPaging, load: store.loadLibraryPage,
+                               showSpinner: !store.playlists.isEmpty)
                 }
             }
             .padding(30)
         }
         .refreshable { await store.refreshLibrary() }
         .sheet(item: $collection) { selected in
-            TrackCollectionView(title: selected.title, tracks: selected == .liked ? store.likedTracks : store.recentTracks, isLikedCollection: selected == .liked)
+            TrackCollectionView(collection: selected)
                 .frame(minWidth: 700, idealWidth: 760, minHeight: 450, idealHeight: 560)
         }
         .alert("新建歌单", isPresented: $showCreatePlaylist) {
@@ -478,9 +484,8 @@ struct LibraryView: View {
             }
             .padding(20).frame(maxWidth: .infinity, alignment: .leading)
             .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 21))
-            .contentShape(RoundedRectangle(cornerRadius: 21))
         }
-        .buttonStyle(.plain).hoverEffect()
+        .buttonStyle(IsleHoverButtonStyle(shape: RoundedRectangle(cornerRadius: 21)))
     }
 }
 
@@ -488,44 +493,30 @@ private struct TrackCollectionView: View {
     @Environment(\.soundIsleTheme) private var theme
     @Environment(\.dismiss) private var dismiss
     @Environment(AppStore.self) private var store
-    var title: String
-    var tracks: [Track]
-    var isLikedCollection = false
-    @State private var isLoadingMoreLikes = false
+    let collection: LibraryCollection
 
     var body: some View {
+        let tracks = collection == .liked ? store.likedTracks : store.recentTracks
+        let paging = collection == .liked ? store.likesPaging : CatalogPagination()
         VStack(alignment: .leading, spacing: 22) {
             HStack {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(title).font(.title2.weight(.semibold))
+                    Text(collection.title).font(.title2.weight(.semibold))
                     Text("\(tracks.count) 首音乐").font(.subheadline).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button { dismiss() } label: { Image(systemName: "xmark").frame(width: 40, height: 40) }
-                    .buttonStyle(.bordered).accessibilityLabel("关闭")
+                    .buttonStyle(.bordered).buttonBorderShape(.circle).accessibilityLabel("关闭")
             }
             if let track = tracks.first {
                 Button("播放全部", systemImage: "play.fill") { Task { await store.play(track, context: tracks) } }
                     .buttonStyle(.borderedProminent).tint(theme.accent).foregroundStyle(theme.onAccent)
                 ScrollView {
-                    LazyVStack(spacing: 5) {
-                        ForEach(Array(tracks.enumerated()), id: \.element.id) { index, item in TrackRow(track: item, index: index, context: tracks) }
-                        if isLikedCollection && store.likesHasMore {
-                            Button {
-                                isLoadingMoreLikes = true
-                                Task { await store.loadMoreLikes(); isLoadingMoreLikes = false }
-                            } label: {
-                                HStack {
-                                    Spacer()
-                                    if isLoadingMoreLikes { ProgressView().controlSize(.small) }
-                                    Text(isLoadingMoreLikes ? "正在加载" : "加载更多喜欢的音乐")
-                                    Spacer()
-                                }
-                            }
-                            .buttonStyle(.bordered).disabled(isLoadingMoreLikes)
-                        }
-                    }
+                    PagedTracks(tracks: tracks, source: collection == .liked ? .liked : .recent,
+                                paging: paging, load: store.loadLikesPage)
                 }
+            } else if paging.isLoading || paging.failed {
+                PageFooter(paging: paging, load: store.loadLikesPage)
             } else {
                 IsleEmptyState(symbol: "music.note", title: "故事即将开始", message: "喜欢或播放一首歌后，就能在这里找到它。")
             }
@@ -555,31 +546,17 @@ struct PlaylistDetailView: View {
                             if let first = store.playlistTracks.first { Task { await store.play(first, context: store.playlistTracks) } }
                         }
                         .buttonStyle(.borderedProminent).tint(theme.accent).foregroundStyle(theme.onAccent)
-                        .disabled(store.playlistTracks.isEmpty || store.isPlaylistLoading)
+                        .disabled(store.playlistTracks.isEmpty)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if store.isPlaylistLoading && store.playlistTracks.isEmpty {
                     ProgressView("正在加载歌单").frame(maxWidth: .infinity, minHeight: 190)
-                } else if store.playlistTracks.isEmpty {
+                } else if store.playlistTracks.isEmpty && !store.playlistPaging.failed {
                     IsleEmptyState(symbol: "music.note.list", title: "这张歌单还没有歌曲", message: "在 QQ 音乐添加歌曲后，重新打开即可同步。")
                 } else {
-                    LazyVStack(spacing: 5) {
-                        ForEach(Array(store.playlistTracks.enumerated()), id: \.element.id) { index, track in
-                            TrackRow(track: track, index: index, context: store.playlistTracks, playlist: playlist)
-                        }
-                        if store.playlistHasMore {
-                            Button { Task { await store.loadMorePlaylist() } } label: {
-                                HStack {
-                                    Spacer()
-                                    if store.isPlaylistLoading { ProgressView().controlSize(.small) }
-                                    Text(store.isPlaylistLoading ? "正在加载" : "加载更多歌曲")
-                                    Spacer()
-                                }
-                            }
-                            .buttonStyle(.bordered).disabled(store.isPlaylistLoading)
-                        }
-                    }
+                    PagedTracks(tracks: store.playlistTracks, source: .playlist, playlist: playlist,
+                                paging: store.playlistPaging, load: store.loadPlaylistPage)
                 }
             }
             .padding(30)
@@ -598,7 +575,7 @@ struct ProfileView: View {
                 profileHeader
                 if store.isAuthenticated {
                     HStack(spacing: 16) {
-                        ProfileStat(value: "\(store.playlists.count)", label: "我的歌单", symbol: "square.stack")
+                        ProfileStat(value: store.playlistCountLabel, label: "我的歌单", symbol: "square.stack")
                         ProfileStat(value: "\(store.likedTracks.count)\(store.likesHasMore ? "+" : "")", label: "喜欢的音乐", symbol: "heart")
                         ProfileStat(value: "\(store.recentTracks.count)", label: "本机最近播放", symbol: "clock")
                     }
@@ -606,7 +583,7 @@ struct ProfileView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     SectionHeading(title: "音乐与偏好")
                     profileAction(title: "我的歌单", subtitle: "创建与收藏的音乐片刻", symbol: "square.stack") { store.selectedSection = .library }
-                    profileAction(title: "播放与账号设置", subtitle: "播放控制、账号与本机数据", symbol: "slider.horizontal.3") { store.showSettings = true }
+                    profileAction(title: "播放与账号设置", subtitle: "首选音质、歌词颜色与账号", symbol: "slider.horizontal.3") { store.showSettings = true }
                     profileAction(title: "刷新资料库", subtitle: "同步 QQ 音乐上的最新歌单与收藏", symbol: "arrow.clockwise") {
                         Task { await store.refreshLibrary() }
                     }
@@ -664,9 +641,8 @@ struct ProfileView: View {
                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
             }
             .padding(.vertical, 17).padding(.horizontal, 14)
-            .contentShape(RoundedRectangle(cornerRadius: 15))
         }
-        .buttonStyle(.plain).hoverEffect()
+        .buttonStyle(IsleHoverButtonStyle(shape: RoundedRectangle(cornerRadius: 15)))
     }
 }
 
@@ -684,5 +660,70 @@ private struct ProfileStat: View {
         }
         .padding(22).frame(maxWidth: .infinity, alignment: .leading)
         .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 20))
+    }
+}
+
+/// Prefetch within the last visible rows. The footer also covers a fast jump
+/// directly to the end and filters with a short first page.
+private struct PageTrigger: View {
+    let page: CatalogPagination.Page?
+    let load: (CatalogPagination.Page) async -> Void
+
+    var body: some View {
+        if let page {
+            Color.clear
+                .onScrollVisibilityChange(threshold: 0.01) { visible in
+                    if visible { Task { await load(page) } }
+                }
+                .id(page.id)
+                .accessibilityHidden(true)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct PageFooter: View {
+    let paging: CatalogPagination
+    let load: (CatalogPagination.Page) async -> Void
+    var showSpinner = true
+
+    var body: some View {
+        if let page = paging.pending {
+            if paging.failed {
+                Button("重新加载", systemImage: "arrow.clockwise") { Task { await load(page) } }
+                    .buttonStyle(.bordered)
+                    .frame(maxWidth: .infinity)
+            } else if paging.isLoading {
+                if showSpinner {
+                    ProgressView().accessibilityLabel("正在加载")
+                        .frame(maxWidth: .infinity).padding(.vertical, 8)
+                }
+            } else {
+                PageTrigger(page: page, load: load)
+                    .frame(height: 2)
+            }
+        }
+    }
+}
+
+private struct PagedTracks: View {
+    let tracks: [Track]
+    let source: TrackListSource
+    var playlist: MusicPlaylist?
+    let paging: CatalogPagination
+    let load: (CatalogPagination.Page) async -> Void
+
+    var body: some View {
+        LazyVStack(spacing: 5) {
+            ForEach(tracks.enumerated(), id: \.element.id) { index, track in
+                TrackRow(track: track, index: index, source: source, playlist: playlist)
+                    .background {
+                        if index >= tracks.count - 4 {
+                            PageTrigger(page: paging.automaticPage, load: load)
+                        }
+                    }
+            }
+            PageFooter(paging: paging, load: load)
+        }
     }
 }

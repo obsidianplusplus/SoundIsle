@@ -36,6 +36,7 @@ struct ProbeCredential { var musicID: String }
     fileprivate static var profileHook: ((QQMusicClient) async throws -> UserProfile)?
     fileprivate static var loginHook: ((QQMusicClient) async throws -> UserProfile)?
     fileprivate static var smsHook: (() async throws -> SMSChallenge)?
+    fileprivate static var playlistsHook: ((Int) async throws -> PlaylistsResponse)?
     fileprivate static var homeHook: (() async throws -> HomeResponse)?
     private(set) var credential: ProbeCredential?
 
@@ -73,7 +74,10 @@ struct ProbeCredential { var musicID: String }
     }
 
     // Empty catalog adapters satisfy AppStore's other paths without external work.
-    func playlists() async throws -> PlaylistsResponse { PlaylistsResponse(playlists: []) }
+    func playlists(page: Int = 1) async throws -> PlaylistsResponse {
+        if let hook = Self.playlistsHook { return try await hook(page) }
+        return PlaylistsResponse(playlists: [])
+    }
     func likes(page: Int) async throws -> TracksResponse { TracksResponse(tracks: []) }
     func playlist(id: String, page: Int) async throws -> PlaylistResponse {
         PlaylistResponse(playlist: MusicPlaylist(id: id, title: "Offline fixture"), tracks: [])
@@ -93,18 +97,19 @@ struct ProbeCredential { var musicID: String }
 }
 
 @MainActor final class WidgetPlaybackPublisher {
-    func update(title: String, artist: String, position: Double, duration: Double, isPlaying: Bool) {}
+    func update(title: String, artist: String, position: Double, duration: Double, isPlaying: Bool, lyrics: [LyricLine], lyricsRevision: UInt64) {}
     func clear() {}
 }
 
 @MainActor final class PlayerController {
     var onPlaybackChanged: ((Bool) -> Void)?
-    var onReload: ((Track) -> Void)?
+    var onReload: ((Track) -> Task<Void, Never>?)?
     var position = 0.0
     var duration = 0.0
     var queue: [Track] = []
     var isPlaying = false
-    var onSelect: ((Track) -> Void)?
+    var onSelect: ((Track) -> Task<Void, Never>?)?
+    var lyricsRevision: UInt64 = 0
     var lyrics: [LyricLine] = []
     var currentTrack: Track?
     func stop() { currentTrack = nil }
@@ -138,6 +143,47 @@ struct ProbeCredential { var musicID: String }
         QQMusicClient.loginHook = nil
         QQMusicClient.smsHook = nil
         QQMusicClient.homeHook = nil
+        QQMusicClient.playlistsHook = nil
+    }
+
+    @MainActor private static func checkCatalogPaging(bookmarks: PlaybackBookmarkFiles) async {
+        resetFixtures()
+        CredentialVault.saved = Data("library-listener".utf8)
+        let first = MusicPlaylist(id: "first", title: "First")
+        let second = MusicPlaylist(id: "second", title: "Second")
+        let gate = Gate<PlaylistsResponse>()
+        var requested: [Int] = []
+        QQMusicClient.playlistsHook = { page in
+            requested.append(page)
+            switch page {
+            case 1: return PlaylistsResponse(playlists: [first], nextPage: 2)
+            case 2: return try await gate.wait()
+            default:
+                if requested.filter({ $0 == 3 }).count == 1 { throw URLError(.networkConnectionLost) }
+                return PlaylistsResponse(playlists: [second], nextPage: page + 1)
+            }
+        }
+        let store = AppStore(bookmarks: bookmarks)
+        await store.start()
+        precondition(requested == [1])
+        let pageTwo = store.libraryPaging.automaticPage!
+        let fetch = Task { await store.loadLibraryPage(pageTwo) }
+        await ready(gate)
+        await store.loadLibraryPage(pageTwo)
+        precondition(requested == [1, 2])
+        gate.succeed(PlaylistsResponse(playlists: [first, second, second], nextPage: 3))
+        await fetch.value
+        precondition(store.playlists.map(\.id) == [first.id, second.id])
+        let pageThree = store.libraryPaging.automaticPage!
+        await store.loadLibraryPage(pageThree)
+        precondition(store.libraryPaging.failed && store.libraryPaging.automaticPage == nil)
+        await store.loadLibraryPage(pageThree)
+        precondition(requested == [1, 2, 3])
+        await store.loadLibraryPage(store.libraryPaging.pending!)
+        precondition(store.libraryPaging.automaticPage?.number == 4)
+        await store.loadLibraryPage(store.libraryPaging.automaticPage!)
+        precondition(requested == [1, 2, 3, 3, 4] && store.libraryPaging.pending == nil)
+        print("PASS: on-demand library paging, coalescing, duplicate pages and retry")
     }
 
     @MainActor static func main() async {
@@ -248,12 +294,16 @@ struct ProbeCredential { var musicID: String }
         }
         precondition(offline.qualityChoices == [.standard, .high])
         let originalPreference = UserDefaults.standard.object(forKey: "playback.audioQuality")
+        offline.setPreferredAudioQuality(.master)
         await offline.changeAudioQuality(to: .high)
-        UserDefaults.standard.set(originalPreference, forKey: "playback.audioQuality")
+        precondition(offline.preferredAudioQuality == .master && UserDefaults.standard.string(forKey: "playback.audioQuality") == AudioQuality.master.rawValue)
+        offline.setPreferredAudioQuality(.lowAAC)
         precondition(offline.selectedAudioQuality == .high && offline.player.actualQuality == nil)
+        UserDefaults.standard.set(originalPreference, forKey: "playback.audioQuality")
         precondition(offline.player.currentTrack?.id == track.id && offline.player.position == 72)
         await offline.logout()
         precondition(bookmarks.read(owner: owner) == nil && offline.player.currentTrack == nil)
         print("PASS: offline playback restore, account isolation and logout cleanup")
+        await checkCatalogPaging(bookmarks: bookmarks)
     }
 }

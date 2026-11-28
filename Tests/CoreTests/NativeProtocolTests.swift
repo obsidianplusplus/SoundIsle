@@ -42,9 +42,13 @@ struct QQRequestSignerTests {
         #expect(lines.map(\.text) == ["微光&风", "再见！"])
         let first = try #require(lines.first)
         #expect(first.highlight(at: 1.2, endingAt: 4) == LyricHighlight())
-        #expect(first.highlight(at: 1.3, endingAt: 4) == LyricHighlight(completed: 0, hasCurrent: true))
+        let early = first.highlight(at: 1.3, endingAt: 4)
+        #expect(early.completed == 0)
+        #expect(abs(try #require(early.currentProgress) - 0.31) < 0.001)
         #expect(first.highlight(at: 1.9, endingAt: 4) == LyricHighlight(completed: 1))
-        #expect(first.highlight(at: 2.81, endingAt: 4) == LyricHighlight(completed: 3, hasCurrent: true))
+        let late = first.highlight(at: 2.81, endingAt: 4)
+        #expect(late.completed == 3)
+        #expect(abs(try #require(late.currentProgress) - 0.016) < 0.001)
         #expect(first.highlight(at: 3.3, endingAt: 4) == LyricHighlight(completed: 4))
         let translated = QQRequestSigner.parseLyrics("[00:01.21]First\n[00:08.0]Unrelated")
         let merged = QQRequestSigner.addingTranslations(translated, to: lines)
@@ -57,13 +61,26 @@ struct QQRequestSignerTests {
         #expect(line.cues == nil)
         #expect(line.text.count == 4)
         #expect(line.highlight(at: 14.0, endingAt: 14) == LyricHighlight(completed: 4))
-        #expect(line.highlight(at: 11.1, endingAt: 14) == LyricHighlight(completed: 1, hasCurrent: true))
+        let backward = line.highlight(at: 11.1, endingAt: 14)
+        #expect(backward.completed == 1)
+        #expect(abs(try #require(backward.currentProgress) - 0.1) < 0.001)
         #expect(line.highlight(at: 9.9, endingAt: 14) == LyricHighlight())
     }
 
     @Test func overlappingWordDurationsHandOffAtNextOnset() throws {
         let line = try #require(QQRequestSigner.parseLyrics("[1000,500]a(1000,500)b(1100,100)").first)
-        #expect(line.highlight(at: 1.15, endingAt: 1.5) == LyricHighlight(completed: 1, hasCurrent: true))
+        let overlap = line.highlight(at: 1.15, endingAt: 1.5)
+        #expect(overlap.completed == 1)
+        #expect(abs(try #require(overlap.currentProgress) - 0.5) < 0.001)
+    }
+
+    @Test func locatesActiveLyricAfterSeekingAcrossBoundaries() {
+        let lines = QQRequestSigner.parseLyrics("[00:02]一\n[00:05]二\n[00:06]三")
+        #expect(LyricLine.activeIndex(in: [], at: 0) == nil)
+        #expect(LyricLine.activeIndex(in: lines, at: 0) == nil)
+        #expect(LyricLine.activeIndex(in: lines, at: 5) == 1)
+        #expect(LyricLine.activeIndex(in: lines, at: 20) == 2)
+        #expect(LyricLine.activeIndex(in: lines, at: 4.9) == 0)
     }
 
     @Test func decodesPlainAndBase64Lyrics() throws {

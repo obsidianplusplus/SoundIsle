@@ -94,3 +94,54 @@ extension AppStore {
     }
 }
 #endif
+
+#if DEBUG && targetEnvironment(simulator)
+extension AppStore {
+    func checkDemoWidgetIntents() async {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard arguments.contains("--ui-testing-demo"), isDemo, let first = DemoCatalog.tracks.first else { return }
+        let report = URL.documentsDirectory.appending(path: "widget-intents-check.txt")
+        func write(_ text: String) { try? text.write(to: report, atomically: true, encoding: .utf8) }
+        func require(_ condition: Bool, _ issue: String) throws {
+            if !condition { throw MusicError.message(issue) }
+        }
+        func waitUntilPlaying() async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while !player.isPlaying, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            try require(player.isPlaying, "playback did not start")
+        }
+        func send(_ action: WidgetTransportAction) async throws {
+            _ = try await WidgetTransportIntent(action, testing: WidgetTransport(store: self)).perform()
+        }
+        write("Running widget controls")
+        do {
+            await play(first, context: DemoCatalog.tracks)
+            try await waitUntilPlaying()
+            try await send(.pause)
+            guard let initial = WidgetPlaybackSnapshot.read() else { throw MusicError.message("missing snapshot") }
+            try require(!initial.isPlaying && initial.title == first.title, "pause did not reach snapshot")
+            try await send(.forward)
+            guard let advanced = WidgetPlaybackSnapshot.read(),
+                  let index = advanced.lyricIndex(at: .now) else { throw MusicError.message("missing timed lyric") }
+            try require(abs(advanced.position - initial.position - 15) < 0.6, "forward seek failed")
+            try require(advanced.lyrics?[index].text == DemoCatalog.lyrics[index].text && index > 0, "wrong lyric after seek")
+            try await send(.rewind)
+            try require(abs(player.position - initial.position) < 0.6, "rewind failed")
+            // The demo startup adapter restores a paused bookmark with no AVPlayerItem.
+            await start()
+            try require(!player.isPlaying && player.currentTrack?.id == first.id, "bookmark restore failed")
+            try await send(.play)
+            try await waitUntilPlaying()
+            try await send(.next)
+            try require(player.currentTrack?.id == DemoCatalog.tracks[1].id, "next failed")
+            try await send(.previous)
+            try require(player.currentTrack?.id == first.id, "previous failed")
+            try await send(.pause)
+            try require(WidgetPlaybackSnapshot.read()?.isPlaying == false, "paused widget clock still advancing")
+            write("PASS: native AppIntent play/pause/next/previous/forward/rewind, shared playback state and timed lyrics")
+        } catch { write("FAIL: \(error.localizedDescription)") }
+    }
+}
+#endif

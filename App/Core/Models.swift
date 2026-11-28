@@ -51,7 +51,7 @@ struct LyricCue: Codable, Sendable {
 
 struct LyricHighlight: Equatable {
     var completed = 0
-    var hasCurrent = false
+    var currentProgress: Double?
 }
 
 struct LyricLine: Codable, Identifiable, Sendable {
@@ -60,6 +60,18 @@ struct LyricLine: Codable, Identifiable, Sendable {
     var translation: String? = nil
     var cues: [LyricCue]? = nil
     var id: Double { time }
+
+    /// Source lyrics are sorted by start time. Return the last line which has begun.
+    static func activeIndex(in lines: [LyricLine], at position: Double) -> Int? {
+        var lower = 0
+        var upper = lines.count
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2
+            if lines[middle].time <= position { lower = middle + 1 }
+            else { upper = middle }
+        }
+        return lower > 0 ? lower - 1 : nil
+    }
 
     /// Counts extended grapheme clusters, so an emoji or accented letter lights up as one character.
     func highlight(at position: Double, endingAt end: Double) -> LyricHighlight {
@@ -77,8 +89,9 @@ struct LyricLine: Codable, Identifiable, Sendable {
             let count = cue.text.count
             if count > 0, position < cue.start + cue.duration, cue.duration > 0 {
                 let fraction = (position - cue.start) / cue.duration
-                let offset = min(count - 1, Int(fraction * Double(count)))
-                return LyricHighlight(completed: completed + offset, hasCurrent: true)
+                let characterPosition = fraction * Double(count)
+                let offset = min(count - 1, Int(characterPosition))
+                return LyricHighlight(completed: completed + offset, currentProgress: characterPosition - Double(offset))
             }
             completed += count
         }
@@ -87,7 +100,7 @@ struct LyricLine: Codable, Identifiable, Sendable {
 }
 
 struct HomeResponse: Codable, Sendable { var playlists: [MusicPlaylist]; var tracks: [Track] }
-struct PlaylistsResponse: Codable, Sendable { var playlists: [MusicPlaylist] }
+struct PlaylistsResponse: Codable, Sendable { var playlists: [MusicPlaylist]; var nextPage: Int? = nil }
 struct TracksResponse: Codable, Sendable { var tracks: [Track]; var hasMore: Bool? = nil; var nextPage: Int? = nil }
 struct PlaylistResponse: Codable, Sendable { var playlist: MusicPlaylist; var tracks: [Track]; var hasMore: Bool? = nil; var nextPage: Int? = nil }
 struct SearchResponse: Codable, Sendable { var tracks: [Track]; var hasMore: Bool }

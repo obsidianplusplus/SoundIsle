@@ -1,0 +1,180 @@
+import SwiftUI
+import WidgetKit
+
+private let families: [WidgetFamily] = [.systemSmall, .systemMedium]
+
+struct CassetteWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "SoundIsleCassette", provider: PlaybackProvider()) { entry in
+            CassetteFace(entry: entry)
+        }
+        .configurationDisplayName("随身听")
+        .description("在磁带上查看曲名，用面板按钮播放、暂停或切歌。")
+        .supportedFamilies(families)
+        .supportedMountingStyles([.elevated, .recessed])
+    }
+}
+
+private struct CassetteFace: View {
+    let entry: PlaybackEntry
+    @Environment(\.widgetFamily) private var family
+    @Environment(\.widgetRenderingMode) private var mode
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 9) {
+                ForEach(0..<2) { i in
+                    if i == 1 { Spacer(minLength: 4) }
+                    ZStack {
+                        Circle().strokeBorder(lineWidth: 2)
+                        Image(systemName: "gearshape.fill").font(.system(size: 13))
+                    }
+                    .frame(width: 26, height: 26)
+                }
+            }
+            .padding(.horizontal, family == .systemMedium ? 30 : 12)
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity)
+            .foregroundStyle(Color.white.opacity(0.85))
+            .background(.black.opacity(0.4), in: Capsule())
+            .accessibilityHidden(true)
+
+            VStack(spacing: 2) {
+                Text(entry.track?.title ?? "还没有播放记录")
+                    .font(.headline.weight(.semibold)).lineLimit(1)
+                if family == .systemMedium || entry.track == nil {
+                    Text(entry.track?.artist ?? "打开声屿，选一首歌").font(.caption).lineLimit(1)
+                }
+            }
+            .privacySensitive(entry.track != nil)
+            if let track = entry.track {
+                HStack(spacing: family == .systemMedium ? 18 : 5) {
+                    WidgetControl(action: .previous)
+                    WidgetControl(action: track.playbackInterval(at: entry.date) == nil ? .play : .pause, prominent: true)
+                    WidgetControl(action: .next)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .foregroundStyle(mode == .fullColor ? Color.white : Color.primary)
+        .containerBackground(for: .widget) {
+            LinearGradient(colors: [Color(red: 0.44, green: 0.20, blue: 0.12), Color(red: 0.21, green: 0.11, blue: 0.12)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+        }
+    }
+}
+
+struct PracticeWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "SoundIslePractice", provider: PlaybackProvider()) { entry in
+            PracticeFace(entry: entry)
+        }
+        .configurationDisplayName("精听面板")
+        .description("显示听到的位置，轻点向前或向后跳转十五秒。")
+        .supportedFamilies(families)
+        .supportedMountingStyles([.elevated, .recessed])
+    }
+}
+
+private struct PracticeFace: View {
+    let entry: PlaybackEntry
+    @Environment(\.widgetFamily) private var family
+    @Environment(\.widgetRenderingMode) private var mode
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(entry.track?.title ?? "还没有播放记录")
+                .font(.subheadline.weight(.semibold)).lineLimit(1)
+                .privacySensitive(entry.track != nil)
+            if let track = entry.track {
+                Group {
+                    if let interval = track.playbackInterval(at: entry.date) {
+                        Text(timerInterval: interval, countsDown: false, showsHours: false)
+                    } else {
+                        Text(Duration.seconds(track.elapsed(at: entry.date).rounded(.down)).formatted(.time(pattern: .minuteSecond)))
+                    }
+                }
+                .font(.system(size: family == .systemMedium ? 44 : 33, weight: .medium, design: .rounded))
+                .monospacedDigit().privacySensitive()
+                HStack(spacing: family == .systemMedium ? 15 : 5) {
+                    WidgetControl(action: .rewind)
+                    WidgetControl(action: track.playbackInterval(at: entry.date) == nil ? .play : .pause, prominent: true)
+                    WidgetControl(action: .forward)
+                }
+            } else {
+                Text("打开声屿，选一首歌").font(.caption)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .foregroundStyle(mode == .fullColor ? Color.white : Color.primary)
+        .containerBackground(for: .widget) {
+            LinearGradient(colors: [Color(red: 0.11, green: 0.18, blue: 0.28), Color(red: 0.08, green: 0.28, blue: 0.32)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+        }
+    }
+}
+
+struct LyricWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "SoundIsleLyrics", provider: PlaybackProvider(includesLyrics: true)) { entry in
+            LyricFace(entry: entry)
+        }
+        .configurationDisplayName("歌词卡")
+        .description("把当前歌词放在眼前，中号卡片还会显示下一句。")
+        .supportedFamilies(families)
+        .supportedMountingStyles([.elevated, .recessed])
+        .widgetTexture(.paper)
+    }
+}
+
+private struct LyricFace: View {
+    let entry: PlaybackEntry
+    @Environment(\.widgetFamily) private var family
+    @Environment(\.widgetRenderingMode) private var mode
+
+    private func color(_ rgb: Int?, fallback: Color) -> Color {
+        guard mode == .fullColor, let rgb else { return fallback }
+        return Color(.sRGB, red: Double((rgb >> 16) & 255) / 255, green: Double((rgb >> 8) & 255) / 255,
+                     blue: Double(rgb & 255) / 255)
+    }
+
+    var body: some View {
+        let lines = entry.track?.lyrics ?? []
+        let index = entry.track?.lyricIndex(at: entry.date)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(entry.track?.title ?? "歌词卡").font(.caption.weight(.semibold)).lineLimit(1)
+                    .privacySensitive(entry.track != nil)
+                Spacer(minLength: 4)
+                if let track = entry.track {
+                    WidgetControl(action: track.playbackInterval(at: entry.date) == nil ? .play : .pause)
+                }
+            }
+            .frame(height: 36)
+            if let index {
+                Text(verbatim: lines[index].text)
+                    .font((family == .systemMedium ? Font.title3 : .headline).weight(.semibold))
+                    .lineLimit(3).minimumScaleFactor(0.8)
+                    .foregroundStyle(color(entry.lyricColors?.playing, fallback: .primary)).privacySensitive()
+                if family == .systemMedium, lines.indices.contains(index + 1) {
+                    Text(verbatim: lines[index + 1].text)
+                        .font(.subheadline).lineLimit(1)
+                        .foregroundStyle(color(entry.lyricColors?.inactive, fallback: .secondary)).privacySensitive()
+                }
+            } else if let first = lines.first {
+                Text("前奏").font(.caption)
+                Text(verbatim: first.text).font(.headline).lineLimit(2)
+                    .foregroundStyle(color(entry.lyricColors?.inactive, fallback: .secondary)).privacySensitive()
+            } else {
+                Text(entry.track == nil ? "打开声屿，选一首歌" : "当前没有同步歌词")
+                    .font(.subheadline)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .foregroundStyle(mode == .fullColor ? Color.white : Color.primary)
+        .containerBackground(for: .widget) {
+            LinearGradient(colors: [Color(red: 0.26, green: 0.16, blue: 0.31), Color(red: 0.15, green: 0.13, blue: 0.23)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+        }
+    }
+}

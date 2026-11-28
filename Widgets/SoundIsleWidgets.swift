@@ -6,33 +6,62 @@ struct SoundIsleWidgets: WidgetBundle {
     var body: some Widget {
         RecordWidget()
         ListeningPositionWidget()
+        CassetteWidget()
+        PracticeWidget()
+        LyricWidget()
     }
 }
 
-private struct PlaybackEntry: TimelineEntry {
+struct PlaybackEntry: TimelineEntry {
     var date: Date
     var track: WidgetPlaybackSnapshot?
+    var lyricColors: WidgetLyricColors? = nil
 
     static var sample: Self {
         let now = Date.now
         return Self(date: now, track: WidgetPlaybackSnapshot(title: "潮汐来信", artist: "声屿声音实验室", position: 18,
-                                                             duration: 32, isPlaying: false, updatedAt: now))
+                                                             duration: 32, isPlaying: false, updatedAt: now,
+                                                             lyrics: [.init(time: 0, text: "让声音，成为身边的风景"),
+                                                                      .init(time: 16, text: "把思绪交给缓缓起伏的旋律"),
+                                                                      .init(time: 24, text: "此刻，只需要听见自己")]))
     }
 }
 
-private struct PlaybackProvider: TimelineProvider {
+struct PlaybackProvider: TimelineProvider {
+    var includesLyrics = false
+
     func placeholder(in context: Context) -> PlaybackEntry { .sample }
 
     func getSnapshot(in context: Context, completion: @escaping (PlaybackEntry) -> Void) {
-        completion(context.isPreview ? .sample : PlaybackEntry(date: .now, track: .read()))
+        completion(context.isPreview ? .sample : PlaybackEntry(date: .now, track: .read(), lyricColors: includesLyrics ? .read() : nil))
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<PlaybackEntry>) -> Void) {
         let now = Date.now
         let track = WidgetPlaybackSnapshot.read()
-        let entry = PlaybackEntry(date: now, track: track)
-        let policy: TimelineReloadPolicy = track?.playbackInterval(at: now).map { .after($0.upperBound) } ?? .never
-        completion(Timeline(entries: [entry], policy: policy))
+        let colors = includesLyrics ? WidgetLyricColors.read() : nil
+        let entry = PlaybackEntry(date: now, track: track, lyricColors: colors)
+        guard let track, let interval = track.playbackInterval(at: now) else {
+            completion(Timeline(entries: [entry], policy: .never))
+            return
+        }
+        var entries = [entry]
+        var policy: TimelineReloadPolicy = .never
+        if includesLyrics, let lines = track.lyrics {
+            for line in lines {
+                let boundary = interval.lowerBound.addingTimeInterval(line.time)
+                guard boundary > now, boundary < interval.upperBound else { continue }
+                if entries.count >= 100 {
+                    policy = .after(boundary)
+                    break
+                }
+                entries.append(PlaybackEntry(date: boundary, track: track, lyricColors: colors))
+            }
+        }
+        // The last entry freezes the clock and switches the button back to play even
+        // if the app stops here and WidgetKit delays the next provider request.
+        entries.append(PlaybackEntry(date: interval.upperBound, track: track, lyricColors: colors))
+        completion(Timeline(entries: entries, policy: policy))
     }
 }
 
@@ -87,17 +116,36 @@ private struct RecordFace: View {
             LinearGradient(colors: [Color(red: 0.10, green: 0.20, blue: 0.19), Color(red: 0.05, green: 0.09, blue: 0.12)],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
         }
-        .accessibilityElement(children: .combine)
+
     }
 
-    private var disc: some View {
+    @ViewBuilder private var disc: some View {
+        if let track = entry.track {
+            let action: WidgetTransportAction = track.playbackInterval(at: entry.date) == nil ? .play : .pause
+            Button(intent: WidgetTransportIntent(action)) {
+                discArtwork.overlay {
+                    Image(systemName: action == .play ? "play.fill" : "pause.fill")
+                        .foregroundStyle(.black).font(.caption.bold())
+                }
+                .contentShape(.interaction, Circle())
+                .contentShape(.hoverEffect, Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(action == .play ? "播放" : "暂停")
+            .accessibilityIdentifier("widget.transport.\(action.rawValue)")
+        } else {
+            discArtwork
+        }
+    }
+
+    private var discArtwork: some View {
         ZStack {
             Circle().fill(AngularGradient(colors: [.black, .gray, .black, Color(white: 0.26), .black], center: .center))
             ForEach([0.93, 0.83, 0.73, 0.63], id: \.self) { fraction in
                 Circle().stroke(.white.opacity(0.30), lineWidth: 0.7).scaleEffect(fraction)
             }
             Circle().fill(Color(red: 0.52, green: 0.89, blue: 0.74)).scaleEffect(0.42).widgetAccentable()
-            Circle().fill(Color(white: 0.1)).scaleEffect(0.085)
+
         }
         .aspectRatio(1, contentMode: .fit)
         .accessibilityHidden(true)
@@ -122,8 +170,14 @@ private struct ListeningPositionFace: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Label("播放进度", systemImage: "waveform")
-                .font(.caption.weight(.semibold)).widgetAccentable()
+            HStack {
+                Image(systemName: "waveform").widgetAccentable()
+                Spacer()
+                if let track = entry.track {
+                    WidgetControl(action: track.playbackInterval(at: entry.date) == nil ? .play : .pause)
+                    if family == .systemMedium { WidgetControl(action: .next) }
+                }
+            }
             Spacer(minLength: 3)
             Text(entry.track?.title ?? "还没有播放记录")
                 .font((family == .systemMedium ? Font.title2 : .headline).weight(.bold)).lineLimit(1)
@@ -142,7 +196,7 @@ private struct ListeningPositionFace: View {
             LinearGradient(colors: [Color(red: 0.07, green: 0.09, blue: 0.24), Color(red: 0.19, green: 0.11, blue: 0.27)],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
         }
-        .accessibilityElement(children: .combine)
+
     }
 
     @ViewBuilder private func clock(_ track: WidgetPlaybackSnapshot) -> some View {
@@ -155,10 +209,10 @@ private struct ListeningPositionFace: View {
                 Text(clockLabel(track.duration))
             }
         } else {
-            ProgressView(value: min(track.position, track.duration), total: track.duration)
+            ProgressView(value: track.elapsed(at: entry.date), total: track.duration)
                 .tint(.white).widgetAccentable()
             HStack {
-                Text(clockLabel(track.position))
+                Text(clockLabel(track.elapsed(at: entry.date)))
                 Spacer()
                 Text(clockLabel(track.duration))
             }

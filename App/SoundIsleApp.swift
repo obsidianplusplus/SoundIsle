@@ -1,9 +1,17 @@
 import SwiftUI
+import AppIntents
 
 @main
 struct SoundIsleApp: App {
-    @State private var store = AppStore()
+    @State private var store: AppStore
     @Environment(\.scenePhase) private var scenePhase
+    init() {
+        let store = AppStore()
+        _store = State(initialValue: store)
+        let transport = WidgetTransport(store: store)
+        AppDependencyManager.shared.add(dependency: transport)
+    }
+
     var body: some Scene {
         WindowGroup {
             AppContainer()
@@ -12,6 +20,11 @@ struct SoundIsleApp: App {
                 .tint(store.theme.accent)
                 .task {
                     await store.start()
+#if DEBUG && targetEnvironment(simulator)
+                    if ProcessInfo.processInfo.arguments.contains("--check-widget-intents") {
+                        await store.checkDemoWidgetIntents()
+                    }
+#endif
 #if DEBUG
                     if ProcessInfo.processInfo.arguments.contains("--verify-continuous-playback") {
                         await store.verifyContinuousPlayback()
@@ -34,6 +47,7 @@ private struct AppContainer: View {
     var body: some View {
         @Bindable var store = store
         RootView()
+            .modifier(WidgetLyricColorSync())
             .frame(minWidth: 1000, minHeight: 710)
             .ornament(attachmentAnchor: .scene(.bottom), contentAlignment: .top) {
                 NowPlayingBar().padding(.top, 20)
@@ -59,5 +73,26 @@ private struct AppContainer: View {
                         }
                 }
             }
+    }
+}
+
+extension WidgetTransport {
+    @MainActor init(store: AppStore) {
+        self.init { action in
+            let player = store.player
+            guard player.currentTrack != nil else { throw MusicError.message("请先在声屿中选择一首歌。") }
+            switch action {
+            case .play: await player.resumePlayback()?.value
+            case .pause: player.pausePlayback()
+            case .previous: await player.previous()?.value
+            case .next: await player.next()?.value
+            case .rewind: player.seek(to: player.position - 15)
+            case .forward: player.seek(to: player.position + 15)
+            }
+            store.savePlayback()
+            if action == .play || action == .next || action == .previous, let message = player.errorMessage {
+                throw MusicError.message(message)
+            }
+        }
     }
 }

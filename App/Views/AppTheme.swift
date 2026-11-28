@@ -84,10 +84,8 @@ struct ThemePalettePicker: View {
                         RoundedRectangle(cornerRadius: 15)
                             .strokeBorder(selection == option ? option.accent.opacity(0.75) : .clear, lineWidth: 1.5)
                     }
-                    .contentShape(RoundedRectangle(cornerRadius: 15))
                 }
-                .buttonStyle(.plain)
-                .hoverEffect()
+                .buttonStyle(IsleHoverButtonStyle(shape: RoundedRectangle(cornerRadius: 15)))
                 .accessibilityLabel("主题颜色，\(option.title)")
                 .accessibilityValue(selection == option ? "已选中" : "未选中")
                 .accessibilityAddTraits(selection == option ? [.isSelected] : [])
